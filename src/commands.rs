@@ -1,0 +1,803 @@
+//! Implementations of every `ibx` subcommand.
+//!
+//! `build`/`push`/`tar` run a pre-flight [`doctor`] check first, exactly like
+//! the original shell helper.
+
+use crate::cli::{
+    BakeArgs, BuildArgs, BuilderArgs, Cli, CompletionsArgs, ConfigCmd, ConfigSubcommand, DaemonArgs,
+    InitArgs, PromoteArgs, PruneArgs, RunArgs, ScanArgs, TarArgs, TestArgs,
+};
+use crate::config;
+use crate::docker;
+use crate::logger;
+use anyhow::{anyhow, bail, Context, Result};
+use clap::CommandFactory;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+
+/// Display a config path, but show `./<name>` when it is the current working
+/// directory's config file. This keeps the common "I ran ibx in my project dir"
+/// case free of a long absolute path while still showing the real location for
+/// the exe-dir or `$HOME/<name>` fallbacks.
+fn display_config_path(path: &Path) -> String {
+    let name = config::config_file_name();
+    if let Ok(cwd) = std::env::current_dir() {
+        if path == cwd.join(&name) {
+            // Config lives in the current directory: show just the file name
+            // without the redundant `./` prefix.
+            return name;
+        }
+    }
+    path.display().to_string()
+}
+
+/// Convert shared [`BuildArgs`] into the docker wrapper's [`docker::BuildOpts`].
+fn to_opts(a: &BuildArgs) -> docker::BuildOpts {
+    docker::BuildOpts {
+        name: a.name.clone(),
+        tag: a.tag.clone(),
+        latest: a.latest,
+        tag_sha: a.tag_sha,
+        tag_branch: a.tag_branch,
+        git: a.git,
+        registry: a.registry.clone(),
+        file: a.file.clone(),
+        context: a.context.clone(),
+        target: a.target.clone(),
+        build_arg: a.build_arg.clone(),
+        label: a.label.clone(),
+        annotation: a.annotation.clone(),
+        secret: a.secret.clone(),
+        ssh: a.ssh.clone(),
+        add_host: a.add_host.clone(),
+        network: a.network.clone(),
+        platform: a.platform.clone(),
+        cache: a.cache,
+        cache_registry: a.cache_registry.clone(),
+        cache_gha: a.cache_gha,
+        no_cache: a.no_cache,
+        pull: a.pull,
+        sbom: a.sbom,
+        provenance: a.provenance,
+        progress: a.progress.clone(),
+        quiet: a.quiet,
+        dry_run: a.dry_run,
+    }
+}
+
+/// Verify the Docker / buildx environment. Returns `Err` when any check fails.
+///
+/// `image_name` is the name supplied via `--name` (if any); when present it
+/// satisfies the image-name requirement so a config file is not mandatory.
+///
+/// `image_tag` is the tag supplied via `--tag` (if any). When present it is
+/// reported as the target tag and takes precedence over the `IBX_IMAGE_TAG`
+/// config value — matching the actual build resolution.
+pub fn doctor(image_name: Option<&str>, image_tag: Option<&str>) -> Result<()> {
+    logger::info("Checking Docker environment...");
+
+    let mut ok = true;
+
+    if docker::docker_daemon_ok() {
+        logger::success("Docker daemon is running");
+    } else {
+        logger::error("Docker daemon is not accessible");
+        ok = false;
+    }
+
+    if docker::buildx_available() {
+        logger::success("Docker Buildx is available");
+    } else {
+        logger::error("Docker Buildx is not available");
+        ok = false;
+    }
+
+    let cfg = config::load_config();
+    match &cfg.path {
+        Some(path) => logger::success(&format!(
+            "Config file found: {}",
+            display_config_path(path)
+        )),
+        None => {
+            logger::warn("Config file not found");
+            logger::warning("Run 'ibx init' to create one");
+        }
+    }
+
+    // Print every parameter currently loaded from the .ibx file so the user can
+    // verify exactly what `ibx` will use. Sorted for stable, scannable output.
+    if cfg.path.is_some() {
+        if cfg.vars.is_empty() {
+            logger::info("Config file contains no parameters");
+        } else {
+            logger::info(&format!("Config parameters ({}):", cfg.vars.len()));
+            let mut keys: Vec<&String> = cfg.vars.keys().collect();
+            keys.sort();
+            for k in keys {
+                logger::info(&format!("  {} = {}", k, cfg.vars[k]));
+            }
+        }
+    }
+
+    let mut missing: Vec<&str> = Vec::new();
+    if image_name.is_none() && cfg.get("IBX_IMAGE_NAME").is_none() {
+        missing.push("IBX_IMAGE_NAME");
+    }
+    if !missing.is_empty() {
+        logger::error("Missing configuration:");
+        for var in &missing {
+            logger::error(&format!("  - {}", var));
+        }
+        ok = false;
+    }
+
+    println!();
+
+    if ok {
+        logger::success("All checks passed!");
+        let name = image_name
+            .map(str::to_string)
+            .or_else(|| cfg.get_owned("IBX_IMAGE_NAME"))
+            .unwrap_or_default();
+        let tag = image_tag
+            .map(str::to_string)
+            .or_else(|| cfg.get_owned("IBX_IMAGE_TAG"))
+            .unwrap_or_else(|| "<auto>".to_string());
+        logger::info(&format!("Target image: {}:{}", name, tag));
+        Ok(())
+    } else {
+        logger::error("Some checks failed. Please review the issues above.");
+        Err(anyhow!("environment checks failed"))
+    }
+}
+
+pub fn build(args: &BuildArgs) -> Result<()> {
+    docker::buildx_build(&to_opts(args), docker::BuildMode::Load, Path::new(""))?;
+    Ok(())
+}
+
+pub fn push(args: &BuildArgs) -> Result<()> {
+    docker::buildx_build(&to_opts(args), docker::BuildMode::Push, Path::new(""))?;
+    Ok(())
+}
+
+pub fn tar(args: &TarArgs) -> Result<()> {
+    docker::buildx_build(&to_opts(&args.build), docker::BuildMode::Tar, &args.path)?;
+    Ok(())
+}
+
+/// Preview all build outputs (build/load, push, tar) and the prune command
+/// without building or pruning anything.
+pub fn test(args: &TestArgs) -> Result<()> {
+    docker::preview_build(&to_opts(&args.build), Path::new("app.tar"))?;
+    docker::preview_prune(
+        args.max_used_space.as_deref(),
+        args.min_free_space.as_deref(),
+        args.reserved_space.as_deref(),
+    )
+}
+
+/// Build the image locally, then `docker run` it (trailing args after `--`).
+pub fn run(args: &RunArgs) -> Result<()> {
+    let opts = to_opts(&args.build);
+    let image = docker::buildx_build(&opts, docker::BuildMode::Load, Path::new(""))?;
+    if opts.dry_run {
+        return Ok(());
+    }
+    docker::docker_run(&image, &args.args)
+}
+
+pub fn prune(args: &PruneArgs) -> Result<()> {
+    if args.dry_run {
+        docker::buildx_prune(
+            args.all,
+            args.force,
+            args.max_used_space.as_deref(),
+            args.min_free_space.as_deref(),
+            args.reserved_space.as_deref(),
+            true,
+        )?;
+        return Ok(());
+    }
+    logger::info("Pruning buildx build cache...");
+    docker::buildx_prune(
+        args.all,
+        args.force,
+        args.max_used_space.as_deref(),
+        args.min_free_space.as_deref(),
+        args.reserved_space.as_deref(),
+        false,
+    )?;
+    logger::success("Build cache pruned");
+    Ok(())
+}
+
+pub fn inspect() -> Result<()> {
+    docker::buildx_inspect(docker::IBX_BUILDER_NAME)
+}
+
+pub fn ls() -> Result<()> {
+    docker::buildx_ls()
+}
+
+pub fn bake(args: &BakeArgs) -> Result<()> {
+    docker::buildx_bake(&args.args)
+}
+
+pub fn promote(args: &PromoteArgs) -> Result<()> {
+    docker::promote(&args.source, &args.dest)?;
+    logger::success(&format!("Promoted {} -> {}", args.source, args.dest));
+    Ok(())
+}
+
+pub fn scan(args: &ScanArgs) -> Result<()> {
+    logger::info(&format!("Scanning {} for vulnerabilities...", args.image));
+    docker::scan(&args.image)
+}
+
+pub fn pull() -> Result<()> {
+    logger::info("Pulling all local images...");
+    let images = docker::list_images()?;
+    if images.is_empty() {
+        logger::warn("No images to pull");
+        return Ok(());
+    }
+    for img in &images {
+        logger::info(&format!("Pulling: {}", img));
+        if !docker::pull_image(img)? {
+            logger::warn(&format!("Failed to pull: {}", img));
+        }
+    }
+    logger::success("Pull completed");
+    Ok(())
+}
+
+pub fn clean() -> Result<()> {
+    logger::info("Cleaning dangling images...");
+    let ids = docker::dangling_ids()?;
+    if ids.is_empty() {
+        logger::warning("No dangling images found");
+        return Ok(());
+    }
+    let status = std::process::Command::new("docker")
+        .arg("rmi")
+        .args(&ids)
+        .status()
+        .context("failed to spawn `docker rmi`")?;
+    if !status.success() {
+        bail!("docker rmi failed");
+    }
+    logger::success("Removed dangling images");
+    Ok(())
+}
+
+pub fn builder(args: &BuilderArgs) -> Result<()> {
+    if docker::builder_exists(&args.name) {
+        if !args.no_use {
+            docker::use_builder(&args.name)?;
+        }
+        logger::info(&format!("Switched to builder '{}'", args.name));
+        logger::tip("GC / cache-limit config only takes effect when a builder is created; use `ibx rebuild` to remove and recreate it with new limits");
+        return Ok(());
+    }
+    create_builder_with_config(args)
+}
+
+/// Remove the existing builder (if any), then recreate it with the same
+/// GC / cache-limit config. Useful for applying new cache caps, which only
+/// take effect at creation time. Alias: `ibx rb`.
+pub fn rebuild(args: &BuilderArgs) -> Result<()> {
+    // Warn when the requested cache cap exceeds the recommended 10GB ceiling.
+    if let Some(bytes) = docker::parse_size_bytes(&args.cache_max) {
+        if bytes > docker::CACHE_MAX_LIMIT_BYTES {
+            logger::warn(&format!(
+                "cache-max {} exceeds the recommended 10GB ceiling; the new builder will be created with this cap",
+                args.cache_max
+            ));
+        }
+    }
+
+    if docker::builder_exists(&args.name) {
+        logger::info(&format!("Removing existing builder '{}'...", args.name));
+        docker::remove_builder(&args.name)?;
+    } else {
+        logger::info(&format!(
+            "No existing builder '{}'; creating fresh",
+            args.name
+        ));
+    }
+    create_builder_with_config(args)
+}
+
+/// Generate the buildkitd.toml (unless --config is supplied) and create the
+/// builder with GC / cache-limit config. Shared by `builder` and `rebuild`.
+fn create_builder_with_config(args: &BuilderArgs) -> Result<()> {
+    let config_path = match &args.config {
+        Some(p) => p.clone(),
+        None => {
+            let toml = docker::generate_buildkitd_toml(
+                &args.cache_max,
+                &args.cache_reserved_local,
+                args.cache_keep_duration,
+            );
+            let tmp = std::env::temp_dir().join("ibx-buildkitd.toml");
+            std::fs::write(&tmp, toml)
+                .with_context(|| format!("failed to write {}", tmp.display()))?;
+            logger::info(&format!("Generated buildkitd config: {}", tmp.display()));
+            tmp
+        }
+    };
+
+    docker::create_builder(
+        &args.name,
+        &args.driver,
+        !args.no_use,
+        !args.no_bootstrap,
+        Some(&config_path),
+    )?;
+    logger::success(&format!(
+        "Builder '{}' created (driver={}, cache cap={})",
+        args.name, args.driver, args.cache_max
+    ));
+    Ok(())
+}
+
+pub fn init(args: &InitArgs) -> Result<()> {
+    let target_dir = args
+        .dir
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let config_file = target_dir.join(config::config_file_name());
+
+    if config_file.exists() {
+        logger::warn(&format!("{} already exists", config_file.display()));
+        print!("Overwrite existing file? [y/N] ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let confirmed = std::io::stdin()
+            .read_line(&mut line)
+            .map(|_| {
+                let c = line.trim();
+                c == "y" || c == "Y"
+            })
+            .unwrap_or(false);
+        if !confirmed {
+            logger::warning("Aborted");
+            return Ok(());
+        }
+    }
+
+    let stamp = crate::clock::local_datetime();
+    let content = format!(
+        "# Docker buildx configuration\n# Generated by ibx init at {}\nIBX_IMAGE_NAME={}\n# IBX_IMAGE_TAG=$(date +%Y%m%d)\nIBX_IMAGE_PLATFORM=linux/amd64,linux/arm64\n",
+        stamp,
+        args.name
+    );
+
+    std::fs::write(&config_file, content)
+        .with_context(|| format!("failed to write {}", config_file.display()))?;
+    logger::success(&format!(
+        "Configuration written to {}",
+        config_file.display()
+    ));
+    logger::warning(&format!(
+        "Edit {} to customize settings",
+        config_file.display()
+    ));
+    logger::tip("Run 'ibx doctor' to verify configuration");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
+}
+
+/// Host-configuration dispatcher. `config user` is Linux-only; `config daemon`
+/// works on every common platform and auto-detects the config location.
+pub fn config(cmd: &ConfigCmd) -> Result<()> {
+    match &cmd.command {
+        Some(ConfigSubcommand::User) => config_user(),
+        Some(ConfigSubcommand::Daemon(args)) => config_daemon(args),
+        Some(ConfigSubcommand::All) | None => config_all(&cmd.daemon),
+    }
+}
+
+/// Apply both the user-group (Linux only) and daemon configuration.
+pub fn config_all(args: &DaemonArgs) -> Result<()> {
+    if std::env::consts::OS == "linux" {
+        config_user()?;
+    } else {
+        logger::info("`ibx config user` is Linux-only; skipping on this platform");
+    }
+    config_daemon(args)?;
+    Ok(())
+}
+
+/// Add the current user to the `docker` group so Docker can run without sudo.
+/// Linux only; requires root.
+pub fn config_user() -> Result<()> {
+    if std::env::consts::OS != "linux" {
+        bail!("`ibx config user` is only supported on Linux");
+    }
+    if !is_root() {
+        bail!("root privileges required (run `ibx config user` with sudo)");
+    }
+
+    let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+
+    let group_exists = std::process::Command::new("getent")
+        .args(["group", "docker"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !group_exists {
+        let st = std::process::Command::new("groupadd")
+            .arg("docker")
+            .status()
+            .context("failed to spawn `groupadd docker`")?;
+        if !st.success() {
+            bail!("failed to create docker group");
+        }
+        logger::success("Docker group created");
+    }
+
+    let in_group = std::process::Command::new("id")
+        .args(["-nG", &user])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("docker"))
+        .unwrap_or(false);
+
+    if in_group {
+        logger::warning(&format!("User {} is already in the docker group", user));
+    } else {
+        let st = std::process::Command::new("usermod")
+            .args(["-aG", "docker", &user])
+            .status()
+            .context("failed to spawn `usermod -aG docker`")?;
+        if !st.success() {
+            bail!("failed to add user to the docker group");
+        }
+        logger::success(&format!("User {} added to the docker group!", user));
+        logger::warning("Please log out and back in for changes to take effect");
+    }
+
+    Ok(())
+}
+
+/// Where the Docker daemon configuration lives on this platform.
+enum DaemonTarget {
+    /// A plain `/etc/docker/daemon.json` (native Linux Docker); needs root.
+    DirectFile(PathBuf),
+    /// Docker Desktop `settings.json`; the daemon config is the
+    /// `dockerDaemonConfig` JSON *string* stored inside it.
+    DesktopSettings(PathBuf),
+}
+
+/// Resolve the daemon configuration target for the current OS, or error on
+/// unsupported platforms. `config user` stays Linux-only; `config daemon`
+/// supports every common desktop/server OS.
+fn daemon_target() -> Result<DaemonTarget> {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .or_else(|_| std::env::var("USERPROFILE").map(PathBuf::from))
+        .context("could not determine the user home directory")?;
+    match std::env::consts::OS {
+        "linux" => Ok(DaemonTarget::DirectFile(PathBuf::from(
+            "/etc/docker/daemon.json",
+        ))),
+        "macos" => Ok(DaemonTarget::DesktopSettings(
+            home.join("Library/Containers/com.docker.docker/Data/settings.json"),
+        )),
+        "windows" => {
+            let appdata = std::env::var("APPDATA")
+                .map(PathBuf::from)
+                .context("APPDATA is not set; cannot locate Docker Desktop settings")?;
+            Ok(DaemonTarget::DesktopSettings(appdata.join("Docker/settings.json")))
+        }
+        other => bail!("`ibx config daemon` is not supported on {other}"),
+    }
+}
+
+/// Parse a file as JSON, returning an empty object for empty content.
+fn read_json_value(path: &Path) -> Result<serde_json::Value> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if text.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", path.display()))
+}
+
+/// Edit common parameters in the Docker daemon configuration. Works on Linux,
+/// macOS, and Windows; the config location is auto-detected per platform:
+/// native Linux Docker uses `/etc/docker/daemon.json` (root required), while
+/// macOS / Windows Docker Desktop stores it inside `settings.json` under the
+/// `dockerDaemonConfig` key. Only the requested keys are set; everything else
+/// in the existing config is preserved.
+pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
+    // Nothing requested: don't touch the config.
+    if args.registry_mirror.is_empty()
+        && args.insecure_registry.is_empty()
+        && args.data_root.is_none()
+        && args.log_driver.is_none()
+        && args.log_max_size.is_none()
+        && args.log_max_file.is_none()
+        && args.dns.is_empty()
+        && args.storage_driver.is_none()
+        && args.cgroup_driver.is_none()
+    {
+        logger::info("No daemon configuration parameters specified; nothing to change");
+        return Ok(());
+    }
+
+    let target = daemon_target()?;
+    if let DaemonTarget::DirectFile(_) = &target {
+        if !is_root() {
+            bail!("root privileges required (run `ibx config daemon` with sudo)");
+        }
+    }
+
+    // Load the current daemon config object. For Docker Desktop we also keep the
+    // surrounding `settings.json` and whether `dockerDaemonConfig` was stored as
+    // a string (most versions) or an object, so we can write back in the same
+    // format and avoid breaking the file.
+    let mut cfg: serde_json::Value;
+    let mut desktop: Option<(serde_json::Value, bool)> = None;
+    match &target {
+        DaemonTarget::DirectFile(path) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+            cfg = if path.exists() {
+                read_json_value(path)?
+            } else {
+                serde_json::json!({})
+            };
+        }
+        DaemonTarget::DesktopSettings(path) => {
+            if !path.exists() {
+                bail!(
+                    "Docker Desktop settings not found at {}; start Docker Desktop once so it creates its settings file",
+                    path.display()
+                );
+            }
+            let settings = read_json_value(path)?;
+            let was_string =
+                matches!(settings.get("dockerDaemonConfig"), Some(serde_json::Value::String(_)));
+            cfg = match settings.get("dockerDaemonConfig") {
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                    serde_json::from_str(s).with_context(|| {
+                        format!("{}: dockerDaemonConfig is not valid JSON", path.display())
+                    })?
+                }
+                Some(serde_json::Value::Object(_)) => settings["dockerDaemonConfig"].clone(),
+                _ => serde_json::json!({}),
+            };
+            desktop = Some((settings, was_string));
+        }
+    };
+    if !cfg.is_object() {
+        bail!("the existing daemon configuration is not a JSON object");
+    }
+
+    // Apply the requested parameters.
+    if !args.registry_mirror.is_empty() {
+        cfg["registry-mirrors"] = serde_json::json!(args.registry_mirror);
+    }
+    if !args.insecure_registry.is_empty() {
+        cfg["insecure-registries"] = serde_json::json!(args.insecure_registry);
+    }
+    if let Some(v) = &args.data_root {
+        cfg["data-root"] = serde_json::json!(v);
+    }
+    if let Some(v) = &args.log_driver {
+        cfg["log-driver"] = serde_json::json!(v);
+    }
+    if args.log_max_size.is_some() || args.log_max_file.is_some() {
+        let mut opts = serde_json::Map::new();
+        if let Some(v) = &args.log_max_size {
+            opts.insert("max-size".to_string(), serde_json::json!(v));
+        }
+        if let Some(v) = &args.log_max_file {
+            opts.insert("max-file".to_string(), serde_json::json!(v));
+        }
+        cfg["log-opts"] = serde_json::Value::Object(opts);
+    }
+    if !args.dns.is_empty() {
+        cfg["dns"] = serde_json::json!(args.dns);
+    }
+    if let Some(v) = &args.storage_driver {
+        cfg["storage-driver"] = serde_json::json!(v);
+    }
+    if let Some(v) = &args.cgroup_driver {
+        cfg["exec-opts"] = serde_json::json!([format!("native.cgroupdriver={}", v)]);
+    }
+
+    let pretty = serde_json::to_string_pretty(&cfg)
+        .context("failed to serialize daemon configuration")?;
+
+    // Write back to the platform-correct location.
+    match &target {
+        DaemonTarget::DirectFile(path) => {
+            std::fs::write(path, &pretty)
+                .with_context(|| format!("failed to write {}", path.display()))?;
+            logger::success(&format!("Updated {}", path.display()));
+            logger::tip("Restart Docker to apply: `sudo systemctl restart docker` (or `sudo service docker restart`)");
+        }
+        DaemonTarget::DesktopSettings(path) => {
+            let (mut settings, was_string) = desktop
+                .take()
+                .expect("desktop settings captured during load");
+            if !settings.is_object() {
+                bail!("{} is not a JSON object", path.display());
+            }
+            // Preserve the original storage format.
+            settings["dockerDaemonConfig"] = if was_string {
+                serde_json::json!(pretty)
+            } else {
+                cfg.clone()
+            };
+            let out = serde_json::to_string_pretty(&settings)
+                .context("failed to serialize Docker Desktop settings")?;
+            std::fs::write(path, out)
+                .with_context(|| format!("failed to write {}", path.display()))?;
+            logger::success(&format!("Updated Docker Desktop config at {}", path.display()));
+            logger::tip("Restart Docker Desktop to apply the new daemon configuration");
+        }
+    }
+
+    Ok(())
+}
+
+pub fn completions(args: &CompletionsArgs) -> Result<()> {
+    let mut cmd = Cli::command();
+    let name = cmd.get_name().to_string();
+
+    // Resolve target shell: explicit arg wins, otherwise detect from $SHELL.
+    let shell = match args.shell {
+        Some(s) => s,
+        None => detect_shell()?,
+    };
+
+    if args.print {
+        clap_complete::generate(shell, &mut cmd, &name, &mut std::io::stdout());
+        return Ok(());
+    }
+
+    // Determine the install destination per shell + OS.
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let (dir, filename) = completion_install_path(shell, &home)?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let dest = dir.join(&filename);
+    let mut file = std::fs::File::create(&dest)
+        .with_context(|| format!("failed to write {}", dest.display()))?;
+    clap_complete::generate(shell, &mut cmd, &name, &mut file);
+    logger::success(&format!(
+        "Completion for {:?} installed to {}",
+        shell,
+        dest.display()
+    ));
+
+    // Wire it into the shell rc so it is active for new shells.
+    match shell {
+        clap_complete::Shell::Zsh => {
+            ensure_zsh_fpath(&home)?;
+            // Force a rebuild of the completion cache on next shell start.
+            let _ = std::fs::remove_file(home.join(".zcompdump"));
+            logger::tip("Run `exec zsh` (or `source ~/.zshrc`) to activate in this session");
+        }
+        clap_complete::Shell::Bash => {
+            if cfg!(target_os = "macos") {
+                logger::tip(
+                    "macOS: ensure `[[ -r \"$(brew --prefix)/etc/profile.d/bash_completion.sh\" ]] && . \"$(brew --prefix)/etc/profile.d/bash_completion.sh\"` is in ~/.bashrc",
+                );
+            } else {
+                logger::tip("Bash auto-loads completions from the install dir via bash-completion");
+            }
+            logger::tip("Run `source ~/.bashrc` to activate in this session");
+        }
+        clap_complete::Shell::Fish => {
+            logger::tip(
+                "Fish auto-loads ~/.config/fish/completions; run `source ~/.config/fish/completions/ibx.fish` for this session",
+            );
+        }
+        other => {
+            logger::tip(&format!(
+                "Automatic activation is not supported for {:?}; re-source its rc file",
+                other
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Detect the user's current shell from `$SHELL` (falling back to the
+/// basename of the value). Returns an error prompting for `--shell` if the
+/// shell is unknown.
+fn detect_shell() -> Result<clap_complete::Shell> {
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    let base = std::path::Path::new(&shell)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "zsh" => Ok(clap_complete::Shell::Zsh),
+        "bash" => Ok(clap_complete::Shell::Bash),
+        "fish" => Ok(clap_complete::Shell::Fish),
+        "powershell" | "pwsh" => Ok(clap_complete::Shell::PowerShell),
+        "elvish" => Ok(clap_complete::Shell::Elvish),
+        other => bail!(
+            "could not detect the current shell from $SHELL ({:?}); pass it explicitly, e.g. `ibx completions zsh`",
+            if other.is_empty() { "<empty>" } else { other }
+        ),
+    }
+}
+
+/// Pick a standard install location for the completion script, accounting for
+/// the shell and (where relevant) the operating system.
+fn completion_install_path(shell: clap_complete::Shell, home: &Path) -> Result<(PathBuf, String)> {
+    let p = |sub: &str| home.join(sub);
+    Ok(match shell {
+        clap_complete::Shell::Zsh => (p(".zsh/completions"), "_ibx".to_string()),
+        clap_complete::Shell::Bash => {
+            // On macOS, Homebrew's bash-completion v2 scans its prefix dir.
+            if cfg!(target_os = "macos") {
+                if let Ok(prefix) = std::process::Command::new("brew")
+                    .arg("--prefix")
+                    .output()
+                {
+                    if prefix.status.success() {
+                        let prefix = String::from_utf8_lossy(&prefix.stdout).trim().to_string();
+                        if !prefix.is_empty() {
+                            return Ok((
+                                PathBuf::from(prefix)
+                                    .join("share/bash-completion/completions"),
+                                "ibx".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            (p(".local/share/bash-completion/completions"), "ibx".to_string())
+        }
+        clap_complete::Shell::Fish => (p(".config/fish/completions"), "ibx.fish".to_string()),
+        other => bail!(
+            "automatic install is not supported for {:?}; use `ibx completions {:?} --print` and source it manually",
+            other, other
+        ),
+    })
+}
+
+/// Ensure `~/.zshrc` adds `~/.zsh/completions` to `fpath` so the installed
+/// completion is picked up. The line is prepended at the very top so it is
+/// set *before* any framework (oh-my-zsh, prezto, ...) runs `compinit`.
+/// Idempotent.
+fn ensure_zsh_fpath(home: &Path) -> Result<()> {
+    let rc = home.join(".zshrc");
+    let marker = "~/.zsh/completions";
+    let block =
+        "# ibx shell completion (added by `ibx completions`)\nfpath+=(~/.zsh/completions)\n";
+
+    let content = std::fs::read_to_string(&rc).unwrap_or_default();
+    if content.contains(marker) {
+        return Ok(());
+    }
+
+    let new_content = format!("{}{}", block, content);
+    std::fs::write(&rc, new_content)
+        .with_context(|| format!("failed to update {}", rc.display()))?;
+    logger::info(&format!("Prepended completion fpath to {}", rc.display()));
+    Ok(())
+}

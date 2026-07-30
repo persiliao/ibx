@@ -1,0 +1,740 @@
+//! Thin wrapper around the `docker buildx` CLI and a few `docker` helpers.
+//!
+//! Every function shells out to the docker CLI exactly as the original shell
+//! helper did — `ibx` stays a thin, auditable control plane over buildx rather
+//! than reimplementing the build engine.
+
+use crate::{config, logger};
+use anyhow::{anyhow, bail, Context, Result};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+pub const IBX_BUILDER_NAME: &str = "multi";
+pub const IBX_CACHE_DIR: &str = ".buildx-cache";
+
+/// Recommended ceiling for `--cache-max`. Values above this trigger a warning.
+pub const CACHE_MAX_LIMIT_BYTES: u64 = 10 * 1_000_000_000; // 10GB
+
+/// Parse a docker-style size string (e.g. `5GB`, `512MB`, `10G`) into bytes.
+/// Uses decimal multipliers (1 GB = 10^9) to match buildkit's interpretation.
+/// Returns `None` for unparseable input.
+pub fn parse_size_bytes(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let num_len = s
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .count();
+    let (num_part, unit_part) = s.split_at(num_len);
+    let value: f64 = num_part.trim().parse().ok()?;
+    let unit = unit_part.trim().to_ascii_uppercase();
+    let mult = match unit.as_str() {
+        "B" | "" => 1.0,
+        "K" | "KB" => 1e3,
+        "M" | "MB" => 1e6,
+        "G" | "GB" => 1e9,
+        "T" | "TB" => 1e12,
+        _ => return None,
+    };
+    Some((value * mult) as u64)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BuildMode {
+    Load,
+    Push,
+    Tar,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BuildOpts {
+    pub name: Option<String>,
+    pub tag: Vec<String>,
+    pub latest: bool,
+    pub tag_sha: bool,
+    pub tag_branch: bool,
+    pub git: bool,
+    pub registry: Option<String>,
+    pub file: Option<std::path::PathBuf>,
+    pub context: std::path::PathBuf,
+    pub target: Option<String>,
+    pub build_arg: Vec<String>,
+    pub label: Vec<String>,
+    pub annotation: Vec<String>,
+    pub secret: Vec<String>,
+    pub ssh: Vec<String>,
+    pub add_host: Vec<String>,
+    pub network: Option<String>,
+    pub platform: Option<String>,
+    pub cache: bool,
+    pub cache_registry: Option<String>,
+    pub cache_gha: bool,
+    pub no_cache: bool,
+    pub pull: bool,
+    pub sbom: bool,
+    pub provenance: bool,
+    pub progress: Option<String>,
+    pub quiet: bool,
+    pub dry_run: bool,
+}
+
+/// Return the short git commit SHA, or `None` if not a git repo.
+pub fn git_short_sha() -> Option<String> {
+    git_capture(&["rev-parse", "--short", "HEAD"])
+}
+
+/// Return the current git branch name, or `None`.
+pub fn git_branch() -> Option<String> {
+    git_capture(&["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+/// Return `git describe --tags --always`, or `None`.
+pub fn git_describe() -> Option<String> {
+    git_capture(&["describe", "--tags", "--always"])
+}
+
+fn git_capture(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        // Sanitize refs that are illegal in a docker tag (e.g. `feature/x`).
+        Some(s.replace('/', "-"))
+    }
+}
+
+fn silent(args: &[&str]) -> bool {
+    Command::new("docker")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn docker_daemon_ok() -> bool {
+    silent(&["info"])
+}
+
+pub fn buildx_available() -> bool {
+    silent(&["buildx", "version"])
+}
+
+pub fn builder_exists(name: &str) -> bool {
+    silent(&["buildx", "inspect", name])
+}
+
+/// `docker buildx rm <name>` — removes a builder (and its BuildKit cache).
+pub fn remove_builder(name: &str) -> Result<()> {
+    let status = Command::new("docker")
+        .args(["buildx", "rm", name])
+        .status()
+        .context("failed to spawn `docker buildx rm`")?;
+    if !status.success() {
+        bail!("failed to remove buildx builder '{}'", name);
+    }
+    Ok(())
+}
+
+pub fn create_builder(
+    name: &str,
+    driver: &str,
+    use_default: bool,
+    bootstrap: bool,
+    config_path: Option<&Path>,
+) -> Result<()> {
+    let mut cmd = Command::new("docker");
+    cmd.args(["buildx", "create", "--name", name, "--driver", driver]);
+    if let Some(cfg) = config_path {
+        cmd.arg("--config").arg(cfg);
+    }
+    if use_default {
+        cmd.arg("--use");
+    }
+    if bootstrap {
+        cmd.arg("--bootstrap");
+    }
+    let status = cmd
+        .status()
+        .context("failed to spawn `docker buildx create`")?;
+    if !status.success() {
+        bail!("failed to create buildx builder '{}'", name);
+    }
+    Ok(())
+}
+
+/// Render a `buildkitd.toml` that enables BuildKit automatic GC with the
+/// user-supplied cache ceiling. Mirrors the recommended docker-container
+/// builder GC layout:
+/// * `gcreservedspace` — overall reserved cache space
+/// * gcpolicy #1 — drop stale source.local/cachemount/git checkout older
+///   than `cache_keep_duration`
+/// * gcpolicy #2 — trim any cache over `cache_max`
+/// * gcpolicy #3 (`all = true`) — hard cap on all cache types
+pub fn generate_buildkitd_toml(
+    cache_max: &str,
+    cache_reserved_local: &str,
+    cache_keep_duration: u64,
+) -> String {
+    format!(
+        r#"debug = false
+
+[worker.oci]
+enabled = true
+gc = true
+gcreservedspace = "{cache_max}"
+
+[[worker.oci.gcpolicy]]
+reservedSpace = "{cache_reserved_local}"
+keepDuration = {cache_keep_duration}
+filters = ["type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
+
+[[worker.oci.gcpolicy]]
+reservedSpace = "{cache_max}"
+
+[[worker.oci.gcpolicy]]
+all = true
+reservedSpace = "{cache_max}"
+"#
+    )
+}
+
+pub fn use_builder(name: &str) -> Result<()> {
+    let status = Command::new("docker")
+        .args(["buildx", "use", name])
+        .status()
+        .context("failed to spawn `docker buildx use`")?;
+    if !status.success() {
+        bail!("failed to switch to buildx builder '{}'", name);
+    }
+    Ok(())
+}
+
+/// List local images as `repo:tag`, skipping `<none>` entries.
+pub fn list_images() -> Result<Vec<String>> {
+    let out = Command::new("docker")
+        .args(["images", "--format", "{{.Repository}}:{{.Tag}}"])
+        .output()
+        .context("failed to spawn `docker images`")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let images = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains("<none>"))
+        .map(str::to_string)
+        .collect();
+    Ok(images)
+}
+
+pub fn pull_image(img: &str) -> Result<bool> {
+    let status = Command::new("docker")
+        .args(["pull", img])
+        .status()
+        .with_context(|| format!("failed to spawn `docker pull {}`", img))?;
+    Ok(status.success())
+}
+
+/// Return the IDs of dangling images.
+pub fn dangling_ids() -> Result<Vec<String>> {
+    let out = Command::new("docker")
+        .args(["images", "--filter", "dangling=true", "-q"])
+        .output()
+        .context("failed to spawn `docker images`")?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Collect the full, de-duplicated list of tags for this build.
+///
+/// Both the `--tag` CLI flag and the `IBX_IMAGE_TAG` config value accept
+/// comma-separated tags (e.g. `1,2,3` expands to three tags). Each entry is
+/// split, trimmed, and empty segments are skipped; the final list is
+/// de-duplicated.
+fn resolve_tags(opts: &BuildOpts) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    let mut push = |t: String| {
+        if !t.is_empty() && !tags.contains(&t) {
+            tags.push(t);
+        }
+    };
+
+    if opts.tag.is_empty() {
+        // No explicit --tag: fall back to IBX_IMAGE_TAG (comma-separated),
+        // then today's date.
+        let base = config::load_config()
+            .get_owned("IBX_IMAGE_TAG")
+            .unwrap_or_else(crate::clock::local_date_ymd);
+        for part in base.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            push(part.to_string());
+        }
+    } else {
+        for t in &opts.tag {
+            for part in t.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                push(part.to_string());
+            }
+        }
+    }
+    if opts.latest {
+        push("latest".to_string());
+    }
+    if opts.tag_sha {
+        if let Some(sha) = git_short_sha() {
+            push(sha);
+        } else {
+            logger::warn("--tag-sha ignored: not a git repository");
+        }
+    }
+    if opts.tag_branch {
+        if let Some(b) = git_branch() {
+            // Tag with `<branch>-<git-sha>` when git-managed (slashes → `-`),
+            // falling back to the bare branch name if the SHA can't be read.
+            match git_short_sha() {
+                Some(sha) => push(format!("{}-{}", b, sha)),
+                None => push(b),
+            }
+        } else {
+            logger::warn("--tag-branch ignored: not a git repository");
+        }
+    }
+    if opts.git {
+        if let Some(d) = git_describe() {
+            push(d);
+        } else {
+            logger::warn("--git ignored: not a git repository");
+        }
+    }
+    tags
+}
+
+/// Assemble (but do not execute) the `docker buildx build` command for `mode`.
+///
+/// Returns the constructed [`Command`] plus the primary image reference. This is
+/// the shared core used by both [`buildx_build`] (which executes) and
+/// [`preview_build`] (dry-run of every output mode). Platform is required for
+/// push/tar, matching the real build contract.
+pub fn build_buildx_cmd(
+    opts: &BuildOpts,
+    mode: BuildMode,
+    tar_path: &Path,
+) -> Result<(Command, String, Vec<String>)> {
+    // Load the config file (parsed once into an in-memory map). Build parameters
+    // are read from this map — never from the process environment.
+    let cfg = config::load_config();
+
+    let app_name = match &opts.name {
+        Some(n) => n.clone(),
+        None => cfg
+            .get_owned("IBX_IMAGE_NAME")
+            .ok_or_else(|| {
+                anyhow!(
+                    "required config 'IBX_IMAGE_NAME' is not set \
+                     (add it to your config file or pass --name)"
+                )
+            })?,
+    };
+
+    let env_platform = cfg.get_owned("IBX_IMAGE_PLATFORM");
+    let platform = opts.platform.clone().or(env_platform);
+
+    // Platform is required for push/tar, optional for local load builds.
+    if !matches!(mode, BuildMode::Load) && platform.is_none() {
+        bail!(
+            "config 'IBX_IMAGE_PLATFORM' is not set \
+             (add it to your config file or pass --platform)"
+        );
+    }
+
+    let registry = opts
+        .registry
+        .clone()
+        .or_else(|| cfg.get_owned("IBX_REGISTRY"));
+    let mut tag_base = app_name.clone();
+    if let Some(reg) = &registry {
+        tag_base = format!("{}/{}", reg.trim_end_matches('/'), app_name);
+    }
+
+    let tags = resolve_tags(opts);
+    let primary_ref = format!("{}:{}", tag_base, tags[0]);
+    let tag_refs: Vec<String> = tags
+        .iter()
+        .map(|t| format!("{}:{}", tag_base, t))
+        .collect();
+
+    // The build command contains only parameters the user passes on the CLI
+    // (or via the `.ibx` config -> explicit `--build-arg`). ibx does not inject
+    // any implicit build-args (e.g. IBX_PATH); users forward those explicitly
+    // with `--build-arg`.
+    let mut cmd = Command::new("docker");
+    cmd.arg("buildx").arg("build");
+
+    for t in &tags {
+        cmd.arg("-t").arg(format!("{}:{}", tag_base, t));
+    }
+
+    // Dockerfile, context, target stage.
+    if let Some(file) = &opts.file {
+        cmd.arg("-f").arg(file);
+    }
+    if let Some(target) = &opts.target {
+        cmd.arg("--target").arg(target);
+    }
+
+    // Arbitrary build args, labels, annotations.
+    for ba in &opts.build_arg {
+        cmd.arg("--build-arg").arg(ba);
+    }
+    for l in &opts.label {
+        cmd.arg("--label").arg(l);
+    }
+    for a in &opts.annotation {
+        cmd.arg("--annotation").arg(a);
+    }
+
+    // Secrets / SSH / hosts / network.
+    for s in &opts.secret {
+        cmd.arg("--secret").arg(s);
+    }
+    for s in &opts.ssh {
+        cmd.arg("--ssh").arg(s);
+    }
+    for h in &opts.add_host {
+        cmd.arg("--add-host").arg(h);
+    }
+    if let Some(net) = &opts.network {
+        cmd.arg("--network").arg(net);
+    }
+
+    if opts.pull {
+        cmd.arg("--pull");
+    }
+    if opts.no_cache {
+        cmd.arg("--no-cache");
+    }
+    if opts.sbom {
+        cmd.arg("--sbom=true");
+    }
+    if opts.provenance {
+        cmd.arg("--provenance=true");
+    }
+    if opts.quiet {
+        cmd.arg("-q");
+    }
+    if let Some(p) = &opts.progress {
+        cmd.arg("--progress").arg(p);
+    }
+
+    if matches!(mode, BuildMode::Push | BuildMode::Tar) {
+        let plat = platform.ok_or_else(|| {
+            anyhow!(
+                "a target platform is required (use --platform or set IBX_IMAGE_PLATFORM)"
+            )
+        })?;
+        cmd.arg("--platform").arg(&plat);
+    } else if let Some(plat) = &platform {
+        // Honor an explicit platform for local load builds too.
+        cmd.arg("--platform").arg(plat);
+    }
+
+    // Cache backends. Local cache is skipped for push (it exports to disk);
+    // registry/gha caches work in every mode.
+    let local_cache = opts.cache && !matches!(mode, BuildMode::Push);
+    if local_cache {
+        cmd.arg("--cache-from")
+            .arg(format!("type=local,src={}", IBX_CACHE_DIR));
+        cmd.arg("--cache-to")
+            .arg(format!("type=local,dest={}-new,mode=max", IBX_CACHE_DIR));
+    }
+    if let Some(reference) = &opts.cache_registry {
+        cmd.arg("--cache-from")
+            .arg(format!("type=registry,ref={}", reference));
+        cmd.arg("--cache-to")
+            .arg(format!("type=registry,ref={},mode=max", reference));
+    }
+    if opts.cache_gha {
+        cmd.arg("--cache-from").arg("type=gha");
+        cmd.arg("--cache-to").arg("type=gha,mode=max");
+    }
+
+    match mode {
+        BuildMode::Load => {
+            cmd.arg("--load");
+        }
+        BuildMode::Push => {
+            cmd.arg("--push");
+        }
+        BuildMode::Tar => {
+            cmd.arg("--output")
+                .arg(format!("type=docker,dest={}", tar_path.display()));
+        }
+    }
+
+    cmd.arg(&opts.context);
+
+    Ok((cmd, primary_ref, tag_refs))
+}
+
+/// Run a docker buildx build for the given mode. Returns the primary image ref.
+pub fn buildx_build(opts: &BuildOpts, mode: BuildMode, tar_path: &Path) -> Result<String> {
+    let (mut cmd, primary_ref, tag_refs) = build_buildx_cmd(opts, mode, tar_path)?;
+
+    if opts.dry_run {
+        logger::info("Dry run — the following command would be executed:");
+        println!("{}", render_cmd(&cmd));
+        return Ok(primary_ref);
+    }
+
+    logger::debug(&format!("Executing: {:?}", cmd));
+
+    let status = cmd
+        .status()
+        .context("failed to spawn `docker buildx build`")?;
+    if !status.success() {
+        bail!("docker buildx build failed (exit status: {})", status);
+    }
+
+    // Rotate the local cache directory (mirrors the bash helper).
+    let local_cache = opts.cache && !matches!(mode, BuildMode::Push);
+    if local_cache {
+        logger::debug("Updating build cache");
+        let _ = std::fs::remove_dir_all(IBX_CACHE_DIR);
+        let _ = std::fs::rename(format!("{}-new", IBX_CACHE_DIR), IBX_CACHE_DIR);
+    }
+
+    match mode {
+        BuildMode::Load => {
+            logger::success(&format!("Image built successfully: {}", primary_ref));
+            for r in &tag_refs {
+                logger::info(&format!("  tag: {}", r));
+            }
+        }
+        BuildMode::Push => {
+            logger::success(&format!("Image pushed successfully: {}", primary_ref));
+            for r in &tag_refs {
+                logger::info(&format!("  tag: {}", r));
+            }
+        }
+        BuildMode::Tar => logger::success(&format!("Image exported to: {}", tar_path.display())),
+    }
+
+    Ok(primary_ref)
+}
+
+/// Preview every build output mode — `build` (load), `push`, and `tar` — without
+/// contacting the Docker daemon or building anything. Each mode's resolved
+/// `docker buildx build` command is printed for inspection. Modes that cannot be
+/// resolved (e.g. push/tar without a target platform) are skipped with a warning.
+pub fn preview_build(opts: &BuildOpts, default_tar: &Path) -> Result<()> {
+    let modes: &[(BuildMode, &str)] = &[
+        (BuildMode::Load, "build → load into Docker daemon"),
+        (BuildMode::Push, "push → registry"),
+        (BuildMode::Tar, "export → tar file"),
+    ];
+
+    for (mode, label) in modes {
+        match build_buildx_cmd(opts, *mode, default_tar) {
+            Ok((cmd, primary_ref, _tag_refs)) => {
+                logger::info(&format!("Would {}:", label));
+                println!("  {}", render_cmd(&cmd));
+                logger::tip(&format!("primary ref: {}", primary_ref));
+                println!();
+            }
+            Err(e) => {
+                logger::warn(&format!("Skipped {} ({})", label, e));
+                println!();
+            }
+        }
+    }
+
+    logger::success("Preview complete — no image was built");
+    Ok(())
+}
+
+/// Render a `Command` as a copy-pasteable shell string (best effort).
+fn render_cmd(cmd: &Command) -> String {
+    let mut parts = vec![cmd.get_program().to_string_lossy().to_string()];
+    for a in cmd.get_args() {
+        let s = a.to_string_lossy();
+        if s.contains(' ') || s.contains('=') && s.contains(',') {
+            parts.push(format!("'{}'", s));
+        } else {
+            parts.push(s.to_string());
+        }
+    }
+    parts.join(" ")
+}
+
+/// `docker run --rm <image> [args...]`
+pub fn docker_run(image: &str, args: &[String]) -> Result<()> {
+    let mut cmd = Command::new("docker");
+    cmd.arg("run").arg("--rm").arg(image).args(args);
+    logger::info(&format!("Running: {}", render_cmd(&cmd)));
+    let status = cmd.status().context("failed to spawn `docker run`")?;
+    if !status.success() {
+        bail!("docker run exited with status: {}", status);
+    }
+    Ok(())
+}
+
+/// `docker buildx prune`
+pub fn buildx_prune(
+    all: bool,
+    force: bool,
+    max_used_space: Option<&str>,
+    min_free_space: Option<&str>,
+    reserved_space: Option<&str>,
+    dry_run: bool,
+) -> Result<()> {
+    let mut cmd = build_prune_cmd(all, force, max_used_space, min_free_space, reserved_space);
+
+    if dry_run {
+        logger::info("Dry run — the following command would be executed:");
+        println!("{}", render_cmd(&cmd));
+        return Ok(());
+    }
+
+    let status = cmd
+        .status()
+        .context("failed to spawn `docker buildx prune`")?;
+    if !status.success() {
+        bail!("docker buildx prune failed (exit status: {})", status);
+    }
+    Ok(())
+}
+
+/// Assemble the `docker buildx prune` command without executing it.
+fn build_prune_cmd(
+    all: bool,
+    force: bool,
+    max_used_space: Option<&str>,
+    min_free_space: Option<&str>,
+    reserved_space: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.arg("buildx").arg("prune");
+    if all {
+        cmd.arg("--all");
+    }
+    if force {
+        cmd.arg("--force");
+    }
+    if let Some(v) = max_used_space {
+        cmd.arg("--max-used-space").arg(v);
+    }
+    if let Some(v) = min_free_space {
+        cmd.arg("--min-free-space").arg(v);
+    }
+    if let Some(v) = reserved_space {
+        cmd.arg("--reserved-space").arg(v);
+    }
+    cmd
+}
+
+/// Preview the `docker buildx prune` command (used by `ibx test`) without
+/// executing it.
+pub fn preview_prune(
+    max_used_space: Option<&str>,
+    min_free_space: Option<&str>,
+    reserved_space: Option<&str>,
+) -> Result<()> {
+    // Pruning always implies -f in a dry preview; it is not executed here.
+    let cmd = build_prune_cmd(false, true, max_used_space, min_free_space, reserved_space);
+    logger::info("Would prune build cache:");
+    println!("  {}", render_cmd(&cmd));
+    Ok(())
+}
+
+/// `docker buildx inspect <builder>`
+pub fn buildx_inspect(name: &str) -> Result<()> {
+    let status = Command::new("docker")
+        .args(["buildx", "inspect", name])
+        .status()
+        .context("failed to spawn `docker buildx inspect`")?;
+    if !status.success() {
+        bail!("docker buildx inspect failed (exit status: {})", status);
+    }
+    Ok(())
+}
+
+/// `docker buildx ls`
+pub fn buildx_ls() -> Result<()> {
+    let status = Command::new("docker")
+        .args(["buildx", "ls"])
+        .status()
+        .context("failed to spawn `docker buildx ls`")?;
+    if !status.success() {
+        bail!("docker buildx ls failed (exit status: {})", status);
+    }
+    Ok(())
+}
+
+/// `docker buildx bake [args...]`
+pub fn buildx_bake(args: &[String]) -> Result<()> {
+    let status = Command::new("docker")
+        .arg("buildx")
+        .arg("bake")
+        .args(args)
+        .status()
+        .context("failed to spawn `docker buildx bake`")?;
+    if !status.success() {
+        bail!("docker buildx bake failed (exit status: {})", status);
+    }
+    Ok(())
+}
+
+/// Pull `source`, retag as `dest`, then push `dest`.
+pub fn promote(source: &str, dest: &str) -> Result<()> {
+    logger::info(&format!("Pulling {}", source));
+    let ok = Command::new("docker")
+        .args(["pull", source])
+        .status()
+        .context("failed to spawn `docker pull`")?
+        .success();
+    if !ok {
+        bail!("failed to pull {}", source);
+    }
+
+    logger::info(&format!("Tagging {} -> {}", source, dest));
+    let ok = Command::new("docker")
+        .args(["tag", source, dest])
+        .status()
+        .context("failed to spawn `docker tag`")?
+        .success();
+    if !ok {
+        bail!("failed to tag {} as {}", source, dest);
+    }
+
+    logger::info(&format!("Pushing {}", dest));
+    let ok = Command::new("docker")
+        .args(["push", dest])
+        .status()
+        .context("failed to spawn `docker push`")?
+        .success();
+    if !ok {
+        bail!("failed to push {}", dest);
+    }
+    Ok(())
+}
+
+/// `docker scout cves <image>` (falls back with a helpful error).
+pub fn scan(image: &str) -> Result<()> {
+    let status = Command::new("docker")
+        .args(["scout", "cves", image])
+        .status()
+        .context("failed to spawn `docker scout` (is Docker Scout installed?)")?;
+    if !status.success() {
+        bail!(
+            "docker scout scan failed for {} (install/enable Docker Scout: https://docs.docker.com/scout/)",
+            image
+        );
+    }
+    Ok(())
+}

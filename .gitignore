@@ -1,0 +1,16 @@
+# Build artifacts
+/target
+/dist
+**/*.rs.bk
+
+# Local ibx config / state
+.ibx
+.buildx-cache
+.buildx-cache-new
+*.tar
+
+# OS / editor noise
+.DS_Store
+.idea/
+.vscode/
+*.swp

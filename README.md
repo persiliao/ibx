@@ -1,0 +1,457 @@
+# ibx
+
+> A fast, dependency-light **Docker buildx helper**
+
+`ibx` wraps `docker buildx` to make building, pushing, and exporting container
+images pleasant: sane defaults, local layer caching, a friendly `doctor` check,
+and first-class shell completion.
+
+```
+$ ibx init --name my-svc
+$ ibx doctor
+$ ibx build --cache
+$ ibx push --registry docker.io/me --latest
+```
+
+---
+
+## Installation
+
+### 1. Prebuilt binaries (recommended)
+
+Download the binary for your platform from the
+[Releases](https://github.com/persiliao/ibx/releases) page and drop it on your
+`PATH`:
+
+```bash
+# example: Linux x86_64
+curl -L https://github.com/persiliao/ibx/releases/latest/download/ibx-linux-x86_64.tar.gz \
+  | tar -xz -C /usr/local/bin ibx
+chmod +x /usr/local/bin/ibx
+```
+
+### 2. From source with Cargo
+
+```bash
+# from this repo
+cargo install --path .
+# or, once published:
+cargo install ibx
+```
+
+### 3. Build locally
+
+```bash
+git clone https://github.com/persiliao/ibx && cd ibx
+cargo build --release
+./target/release/ibx --help
+```
+
+> Requires **Docker** with the **buildx** plugin (bundled with Docker Desktop
+> and modern Docker Engine). `ibx` itself only shells out to the Docker CLI.
+
+---
+
+## Binary size
+
+`ibx` is tuned to stay small. The release binary is **≈575 KB** (stripped,
+`aarch64` macOS) — roughly half the size of a default `cargo build --release`
+of the same feature set. All functionality is preserved; only dead weight is
+removed.
+
+What keeps it small:
+
+- **Release profile** (`Cargo.toml`) — size-first optimization:
+  ```toml
+  [profile.release]
+  opt-level = "z"   # optimize for size
+  lto = true        # whole-program link-time optimization
+  codegen-units = 1 # better optimization
+  panic = "abort"   # drop unwinding tables (large on macOS)
+  strip = true      # discard debug symbols
+  ```
+- **Minimal dependencies** — `clap` is built with `default-features = false`
+  (only `derive`, `std`, `help`, `usage`, `error-context`); no `cargo` feature.
+- **No heavy crates** — `colored` (replaced by inline ANSI + `IsTerminal`),
+  `dotenvy` (replaced by a tiny built-in `.ibx` parser), and `chrono` (replaced
+  by a `libc`-based local-clock helper, since `libc` is already required) were
+  all removed.
+
+Want it even smaller? Two optional, advanced steps (not enabled by default to
+keep the build reproducible on stable Rust):
+
+1. **UPX** — compress the built binary in place:
+   ```bash
+   upx --best --lzma target/release/ibx
+   ```
+   Typically shrinks the on-disk binary to ~200 KB (decompresses at load time).
+2. **Nightly `build-std` + `panic = "abort"`** — rebuild the standard library
+   itself without unwinding for an extra ~100–200 KB off.
+
+---
+
+## Cross-platform builds
+
+`ibx` ships `make` targets and `cargo` aliases so you can build for every
+common deployment target from a single machine.
+
+### One-time setup
+
+Cross-compilation uses [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild)
++ [Zig](https://ziglang.org) as the cross linker/compiler (no per-target
+toolchains needed):
+
+```bash
+make zigbuild-install        # cargo install cargo-zigbuild (+ Zig hint)
+# macOS : brew install zig
+# Linux : apt-get install zig -y
+make targets                 # rustup target add (all cross targets)
+```
+
+> **Note:** the rustup-managed `cargo` must be first on `PATH` (the `Makefile`
+> does this automatically). If a Homebrew/system `cargo` shadows it, cross
+> targets' std won't be found.
+
+### Build shortcuts
+
+```bash
+make build              # host release build
+make build-macos        # universal macOS binary (arm64 + x86_64) -> dist/ibx
+make build-linux        # x86_64 + aarch64 Linux (glibc)
+make build-linux-musl   # x86_64 + aarch64 Linux (static musl — easy to ship)
+make build-all          # everything above
+```
+
+Or use the equivalent `cargo` aliases (e.g. `cargo build-macos-arm64`,
+`cargo build-linux-x86_64`, `cargo build-linux-musl-arm64`).
+
+### Supported targets
+
+| Platform | Target triples | Notes |
+|---|---|---|
+| macOS (universal) | `aarch64-apple-darwin`, `x86_64-apple-darwin` | lipo-merged into `dist/ibx` |
+| Linux (glibc) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | |
+| Linux (static) | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | no libc dependency at runtime |
+
+**Windows is not supported.** `ibx` uses Unix-only libc calls
+(`geteuid` in `config user`, `localtime_r` in the clock helper), so it does not
+currently compile for `windows-gnu`/`windows-msvc`. The CI release workflow
+still produces a `windows-x86_64` artifact because it builds natively on a
+Windows runner where those calls are behind platform guards — a future
+port would need the same `cfg(unix)` gating applied locally.
+
+---
+
+## Shell completion
+
+`ibx` generates completion scripts for the major shells and can install them
+for you. With no shell argument it auto-detects the current shell from `$SHELL`
+and writes the script to the standard location, wiring it into your shell rc so
+it is effective for new shells:
+
+```bash
+ibx completions                 # detect $SHELL, install + activate
+ibx completions zsh             # explicit shell
+ibx completions zsh --print     # just print to stdout (no install)
+
+# what the installer does per shell:
+#   zsh    → ~/.zsh/completions/_ibx  (prepends fpath to ~/.zshrc)
+#   bash   → macOS: $(brew --prefix)/share/bash-completion/completions/ibx
+#            Linux: ~/.local/share/bash-completion/completions/ibx
+#   fish   → ~/.config/fish/completions/ibx.fish  (auto-loaded)
+# Run `exec zsh` / `source ~/.bashrc` to activate in the current session.
+```
+
+Manual / one-off usage is still supported:
+
+```bash
+ibx completions zsh --print > ~/.zfunc/_ibx
+source <(ibx completions bash)
+ibx completions elvish
+ibx completions powershell
+```
+
+---
+
+## Quick start
+
+```bash
+# 1. Scaffold a config in the current project
+ibx init --name my-svc
+
+# 2. Validate your environment
+ibx doctor
+
+# 3. Build locally and load into the Docker daemon
+ibx build --cache
+
+# 4. Push to a registry
+ibx push --registry docker.io/you --latest
+
+# 5. Export a portable tar instead of pushing
+ibx tar ./my-svc.tar --platform linux/amd64
+```
+
+---
+
+## Commands
+
+| Command | Aliases | Description |
+|---|---|---|
+| `build`  | `load`, `l` | Build the image locally and load it into the Docker daemon |
+| `push`   | `p` | Build **and** push to a registry (multi-platform) |
+| `tar`    | `t` | Build and export the image to a `.tar` file |
+| `run`    | — | Build locally then `docker run` it for a quick smoke test |
+| `pull`   | — | `docker pull` every locally known image |
+| `clean`  | — | Remove dangling images |
+| `prune`  | — | Prune the buildx build cache (`docker buildx prune`) |
+| `builder` | `create` / `rebuild` | Manage the buildx builder; configures BuildKit auto-GC / cache limits. `ibx builder` (no sub) = create-or-switch; `ibx builder rebuild` (alias `ibx builder rb`) removes and recreates the builder |
+| `inspect`| — | Inspect the `multi` builder (`docker buildx inspect`) |
+| `ls`     | — | List buildx builders (`docker buildx ls`) |
+| `bake`   | — | Run a bake target (`docker buildx bake`, args passed through) |
+| `promote`| — | Pull an image, retag it, and push to another reference |
+| `scan`   | — | Scan an image for vulnerabilities (`docker scout`) |
+| `init`   | — | Write a `.ibx` configuration file |
+| `doctor` | — | Check Docker / buildx / config health |
+| `config` | `user` / `daemon` / `all` | Host configuration helpers: `ibx config user` (Linux only) adds the current user to the `docker` group; `ibx config daemon` edits common daemon params (`--registry-mirror`, `--insecure-registry`, `--data-root`, `--log-driver`, `--log-max-size`, `--log-max-file`, `--dns`, `--storage-driver`, `--cgroup-driver`) on **all platforms** — Linux uses `/etc/docker/daemon.json`, macOS/Windows edit Docker Desktop `settings.json`; `ibx config` (no sub) runs both |
+| `completions` | — | Install a shell completion script (auto-detects `$SHELL`; `--print` to stdout) |
+| `help`   | — | Show help (also `--help`) |
+
+`build` / `push` / `tar` run a pre-flight `doctor` check and abort if the
+environment is not healthy.
+
+### Shared build options
+
+These apply to `build`, `push`, `tar`, and `run`.
+
+**Naming & tagging**
+
+| Flag | Meaning |
+|---|---|
+| `--name <NAME>` | Override the image name (otherwise `IBX_IMAGE_NAME` from your `.ibx` config) |
+| `--registry <URL>` | Registry prefix, e.g. `docker.io/you` → `docker.io/you/my-svc:TAG` |
+| `--tag <TAG>` | Image tag; **repeatable** and **highest priority** — always beats `IBX_IMAGE_TAG` (default: today's date `YYYYMMDD`) |
+| `--latest` | Also tag the image as `:latest` |
+| `--tag-sha` | Also tag with the short git commit SHA |
+| `--tag-branch` | Also tag with `<branch>-<git-sha>` (only when git-managed; slashes → `-`) |
+| `--git` | Also tag with `git describe --tags --always` |
+
+**Build inputs**
+
+| Flag | Meaning |
+|---|---|
+| `-f, --file <PATH>` | Path to the Dockerfile |
+| `--context <PATH>` | Build context directory (default: `.`) |
+| `--target <STAGE>` | Build up to a specific multi-stage target |
+| `--build-arg <K=V>` | Build argument (repeatable) |
+| `--label <K=V>` | OCI image label (repeatable) |
+| `--annotation <K=V>` | OCI annotation (repeatable) |
+| `--secret <SPEC>` | Build secret, e.g. `id=npm,src=.npmrc` (repeatable) |
+| `--ssh <SPEC>` | SSH agent/key to forward, e.g. `default` (repeatable) |
+| `--add-host <HOST:IP>` | Extra `/etc/hosts` entry (repeatable) |
+| `--network <MODE>` | Networking mode for `RUN` instructions |
+| `--platform <PLAT>` | Target platform(s), comma-separated (required for `push`/`tar`) |
+
+**Cache & output**
+
+| Flag | Meaning |
+|---|---|
+| `--cache` | Enable local layer caching (`.buildx-cache`) |
+| `--cache-registry <REF>` | Registry-backed cache (`type=registry`) — shareable across machines/CI |
+| `--cache-gha` | GitHub Actions cache backend (`type=gha`) |
+| `--no-cache` | Disable all build cache |
+| `--pull` | Always attempt to pull a newer base image |
+| `--sbom` | Attach a Software Bill of Materials |
+| `--provenance` | Attach provenance attestation |
+| `--progress <TYPE>` | `auto` (default), `plain`, `tty`, `rawjson` |
+| `-q, --quiet` | Suppress build output, print image ID only |
+| `--dry-run` | Print the `docker buildx` command that would run, without executing |
+| `-v, --verbose` | Print debug-level logging (global flag) |
+
+With `--name` you can build without a `.ibx` config at all:
+
+```bash
+ibx build --name my-svc --platform linux/amd64
+```
+
+Inspect exactly what will run before committing to it:
+
+```bash
+ibx push --name my-svc --registry docker.io/me \
+  --platform linux/amd64,linux/arm64 --latest --tag-sha --dry-run
+```
+
+To preview **every** output mode at once (build→load, push, and tar) without
+building anything, use `ibx test`:
+
+```bash
+ibx test --name my-svc --platform linux/amd64 --latest --tag-sha
+# → prints the resolved docker buildx build command for each mode
+#   plus the matching `docker buildx prune` command; nothing is built or pruned
+ibx test --name my-svc --max-used-space 10gb --min-free-space 15gb
+# → the previewed prune command includes the space-control flags
+```
+
+### Utility subcommands
+
+```bash
+ibx run --name my-svc -- --env FOO=bar        # build, then `docker run --rm ... --env FOO=bar`
+ibx test --name my-svc --platform linux/amd64  # preview build/push/tar commands without building
+
+### Builder management with cache limits (auto GC)
+
+`ibx builder` is a command group for managing the buildx builder. Without a
+subcommand it creates (or switches to) a builder and, on first creation, drops
+a generated `buildkitd.toml` so BuildKit runs automatic garbage collection.
+Subcommands `create` and `rebuild` accept the same options:
+
+```bash
+# defaults: 5GB cap, 5GB kept for stale local/cachemount/git, 48h (172800s) staleness
+ibx builder                                  # create-or-switch (no subcommand)
+ibx builder create                           # explicit create-or-switch
+ibx builder create --name ci --cache-max 8GB --cache-keep-duration 86400
+
+# bring your own buildkitd.toml
+ibx builder create --config ./buildkitd.toml
+
+# GC config only applies at creation time; rebuild to re-apply new limits
+ibx builder rebuild                          # remove + recreate (alias: ibx builder rb)
+ibx builder rb --name ci --cache-max 8GB
+```
+
+The generated `buildkitd.toml` looks like:
+
+```toml
+debug = false
+
+[worker.oci]
+enabled = true
+gc = true
+gcreservedspace = "5GB"             # --cache-max
+
+[[worker.oci.gcpolicy]]             # --cache-reserved-local + --cache-keep-duration
+reservedSpace = "5GB"
+keepDuration = 172800
+filters = ["type==source.local", "type==exec.cachemount", "type==source.git.checkout"]
+
+[[worker.oci.gcpolicy]]             # trim any cache over the cap
+reservedSpace = "5GB"
+
+[[worker.oci.gcpolicy]]             # hard cap on all cache types
+all = true
+reservedSpace = "5GB"
+```
+
+`gcreservedspace` / `reservedSpace` are the *space kept for the cache*; once
+usage exceeds them BuildKit GC removes the least valuable entries (stale,
+local, cachemount). GC config only applies at creation time — remove and
+recreate the builder to change limits.
+
+The recommended `--cache-max` ceiling is **10GB**. Specifying a larger value
+prints a warning and reminds you that the change only takes effect if you
+delete and recreate the builder (`docker buildx rm <name>`).
+ibx prune --all --force                        # reclaim buildx cache disk
+ibx prune --max-used-space 10gb -f             # prune until cache usage <= 10GB (LRU eviction overage)
+ibx prune --min-free-space 15gb -f             # prune until >= 15GB disk is free
+ibx prune --reserved-space 5gb -f              # always keep >= 5GB reserved for the cache
+ibx prune --max-used-space 10gb --min-free-space 15gb -f  # hard cap 10GB AND >= 15GB free
+ibx prune --max-used-space 10gb -f --dry-run     # print the prune command without pruning
+ibx ls                                          # list builders
+ibx inspect                                     # inspect the `multi` builder
+ibx bake -f docker-bake.hcl default            # everything after is passed to `buildx bake`
+ibx promote app:staging docker.io/me/app:prod  # pull → retag → push
+ibx scan docker.io/me/app:prod                 # docker scout CVE scan
+ibx completions                                 # auto-detect shell and install completion
+ibx completions zsh --print                      # print the zsh completion script only
+```
+
+---
+
+## Configuration
+
+`ibx` reads a `.ibx` config file discovered with this priority:
+
+1. `${PWD}/.ibx` — current working directory
+2. `<dir of the ibx binary>/.ibx`
+3. `${HOME}/.ibx`
+
+The file name can be overridden with the `IBX_CONFIG` environment variable
+(a bare name is searched in the three locations above; a value containing a
+path separator is used directly).
+
+Build parameters are read **only** from this config file — never from the
+process environment — and any matching CLI flag always takes precedence.
+
+Variables understood:
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `IBX_IMAGE_NAME` | **yes** | — | Image/repository name |
+| `IBX_REGISTRY` | no | — | Registry prefix (e.g. `docker.io/myuser`); overridden by `--registry` |
+| `IBX_IMAGE_TAG` | no | today's date | Overridden by `--tag`; accepts comma-separated tags (e.g. `1,2,3`) |
+| `IBX_IMAGE_PLATFORM` | push/tar | — | e.g. `linux/amd64` |
+| `IBX_DOCKER_TAR` | no | `app.tar` | Default tar name for `ibx tar` |
+
+> `ibx` forwards **only** the parameters you pass on the CLI (or via the `.ibx`
+> config → explicit `--build-arg`). It does **not** inject implicit build-args
+> such as `IBX_PATH`. Pass them explicitly with `--build-arg` if your Dockerfile
+> needs them.
+
+A minimal `.ibx` generated by `ibx init`:
+
+```dotenv
+# Docker buildx configuration
+# Generated by ibx init at 2026-07-23 03:00:43
+IBX_IMAGE_NAME=my-svc
+# IBX_IMAGE_TAG=$(date +%Y%m%d)
+IBX_IMAGE_PLATFORM=linux/amd64
+```
+
+See [`.ibx.example`](./.ibx.example) for the full set of options.
+
+---
+
+## How a build maps to `docker buildx`
+
+`ibx push --registry docker.io/me --tag v1 --latest` roughly expands to:
+
+```bash
+docker buildx build \
+  -t "docker.io/me/my-svc:v1" \
+  -t "docker.io/me/my-svc:latest" \
+  --platform "$IBX_IMAGE_PLATFORM" \
+  --push .
+```
+
+`--cache` adds `--cache-from`/`--cache-to type=local,...` and rotates the local
+cache directory after a successful build, exactly like the original helper.
+
+---
+
+## Development
+
+```bash
+cargo build                 # debug build
+cargo clippy --all-targets  # lints
+cargo fmt --check           # formatting
+cargo test                  # (unit tests, when added)
+cargo run -- --help         # try it
+```
+
+The code is organized for readability:
+
+```
+src/
+  main.rs      entry point + dispatch, pre-flight doctor for build ops
+  cli.rs       clap command definitions (subcommands + aliases)
+  config.rs    .ibx discovery + load (IBX_CONFIG override), in-memory config map
+  logger.rs    colored level logging (DEBUG/INFO/WARN/ERROR/SUCCESS/TIP)
+  docker.rs    thin wrapper over `docker buildx` + `docker` helpers
+  commands.rs  command implementations
+```
+
+---
+
+## License
+
+[MIT](./LICENSE) © Persi.Liao <xiangchu.liao@gmail.com>
