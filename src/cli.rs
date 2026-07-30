@@ -114,9 +114,11 @@ pub struct BuildArgs {
     #[arg(long)]
     pub git: bool,
 
-    /// Registry prefix, e.g. docker.io/myuser (CLI overrides the `IBX_REGISTRY` config value)
+    /// Registry prefix, e.g. docker.io/myuser (CLI overrides the `IBX_REGISTRY` config value).
+    /// Repeatable and/or comma-separated: `--registry a.io/u,b.io/u` or
+    /// `--registry a.io/u --registry b.io/u` pushes the same tags to every registry listed.
     #[arg(long)]
-    pub registry: Option<String>,
+    pub registry: Vec<String>,
 
     /// Path to the Dockerfile (docker buildx -f)
     #[arg(short = 'f', long)]
@@ -166,9 +168,12 @@ pub struct BuildArgs {
     #[arg(long)]
     pub cache: bool,
 
-    /// Use a registry-backed cache at the given reference (type=registry)
+    /// Use a registry-backed cache at the given reference (type=registry).
+    /// Repeatable and/or comma-separated: `--cache-registry r1,r2` or
+    /// `--cache-registry r1 --cache-registry r2` attaches every listed cache
+    /// registry as both a `--cache-from` and `--cache-to` source.
     #[arg(long, value_name = "REF")]
-    pub cache_registry: Option<String>,
+    pub cache_registry: Vec<String>,
 
     /// Use the GitHub Actions cache backend (type=gha)
     #[arg(long)]

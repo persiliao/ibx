@@ -53,7 +53,7 @@ pub struct BuildOpts {
     pub tag_sha: bool,
     pub tag_branch: bool,
     pub git: bool,
-    pub registry: Option<String>,
+    pub registry: Vec<String>,
     pub file: Option<std::path::PathBuf>,
     pub context: std::path::PathBuf,
     pub target: Option<String>,
@@ -66,7 +66,7 @@ pub struct BuildOpts {
     pub network: Option<String>,
     pub platform: Option<String>,
     pub cache: bool,
-    pub cache_registry: Option<String>,
+    pub cache_registry: Vec<String>,
     pub cache_gha: bool,
     pub no_cache: bool,
     pub pull: bool,
@@ -353,20 +353,40 @@ pub fn build_buildx_cmd(
         );
     }
 
-    let registry = opts
-        .registry
-        .clone()
-        .or_else(|| cfg.get_owned("IBX_REGISTRY"));
-    let mut tag_base = app_name.clone();
-    if let Some(reg) = &registry {
-        tag_base = format!("{}/{}", reg.trim_end_matches('/'), app_name);
+    // Resolve the list of registries. The CLI `--registry` flag is repeatable
+    // and/or comma-separated, and takes precedence over the comma-separated
+    // `IBX_REGISTRY` config value. Each entry is split on commas, trimmed, and
+    // empty segments are skipped.
+    let mut registries: Vec<String> = Vec::new();
+    if !opts.registry.is_empty() {
+        for r in &opts.registry {
+            for part in r.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                registries.push(part.to_string());
+            }
+        }
+    } else if let Some(reg) = cfg.get_owned("IBX_REGISTRY") {
+        for part in reg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            registries.push(part.to_string());
+        }
     }
 
+    // One tag base per registry; fall back to the bare image name when no
+    // registry is configured (local load / tar builds).
+    let tag_bases: Vec<String> = if registries.is_empty() {
+        vec![app_name.clone()]
+    } else {
+        registries
+            .iter()
+            .map(|reg| format!("{}/{}", reg.trim_end_matches('/'), app_name))
+            .collect()
+    };
+
     let tags = resolve_tags(opts);
-    let primary_ref = format!("{}:{}", tag_base, tags[0]);
-    let tag_refs: Vec<String> = tags
+    let primary_ref = format!("{}:{}", tag_bases[0], tags[0]);
+    // Cross product of tag bases × tags (e.g. every pushed ref).
+    let tag_refs: Vec<String> = tag_bases
         .iter()
-        .map(|t| format!("{}:{}", tag_base, t))
+        .flat_map(|base| tags.iter().map(move |t| format!("{}:{}", base, t)))
         .collect();
 
     // The build command contains only parameters the user passes on the CLI
@@ -376,8 +396,10 @@ pub fn build_buildx_cmd(
     let mut cmd = Command::new("docker");
     cmd.arg("buildx").arg("build");
 
-    for t in &tags {
-        cmd.arg("-t").arg(format!("{}:{}", tag_base, t));
+    for base in &tag_bases {
+        for t in &tags {
+            cmd.arg("-t").arg(format!("{}:{}", base, t));
+        }
     }
 
     // Dockerfile, context, target stage.
@@ -453,11 +475,21 @@ pub fn build_buildx_cmd(
         cmd.arg("--cache-to")
             .arg(format!("type=local,dest={}-new,mode=max", IBX_CACHE_DIR));
     }
-    if let Some(reference) = &opts.cache_registry {
-        cmd.arg("--cache-from")
-            .arg(format!("type=registry,ref={}", reference));
-        cmd.arg("--cache-to")
-            .arg(format!("type=registry,ref={},mode=max", reference));
+    if !opts.cache_registry.is_empty() {
+        // Each CLI entry is repeatable and/or comma-separated (mirrors
+        // `--registry`). Split, trim, and skip empty segments.
+        let mut refs: Vec<String> = Vec::new();
+        for r in &opts.cache_registry {
+            for part in r.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                refs.push(part.to_string());
+            }
+        }
+        for reference in &refs {
+            cmd.arg("--cache-from")
+                .arg(format!("type=registry,ref={}", reference));
+            cmd.arg("--cache-to")
+                .arg(format!("type=registry,ref={},mode=max", reference));
+        }
     }
     if opts.cache_gha {
         cmd.arg("--cache-from").arg("type=gha");

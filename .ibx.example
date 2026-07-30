@@ -3,6 +3,8 @@
 IBX_IMAGE_NAME=my-app
 # Registry prefix for push/tag; CLI --registry overrides this, e.g.:
 # IBX_REGISTRY=docker.io/myuser
+# Comma-separated values push to multiple registries at once, e.g.:
+# IBX_REGISTRY=docker.io/myuser,ghcr.io/myuser
 # IBX_IMAGE_TAG=$(date +%Y%m%d)
 # Comma-separated tags build multiple images at once, e.g.:
 # IBX_IMAGE_TAG=1,2,3

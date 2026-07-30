@@ -229,7 +229,7 @@ These apply to `build`, `push`, `tar`, and `run`.
 | Flag | Meaning |
 |---|---|
 | `--name <NAME>` | Override the image name (otherwise `IBX_IMAGE_NAME` from your `.ibx` config) |
-| `--registry <URL>` | Registry prefix, e.g. `docker.io/you` → `docker.io/you/my-svc:TAG` |
+| `--registry <URL>` | Registry prefix, e.g. `docker.io/you` → `docker.io/you/my-svc:TAG`. **Repeatable and/or comma-separated** (e.g. `--registry a.io/u,b.io/u` or `--registry a.io/u --registry b.io/u`): the same tags are pushed to every registry listed. Overrides `IBX_REGISTRY`. |
 | `--tag <TAG>` | Image tag; **repeatable** and **highest priority** — always beats `IBX_IMAGE_TAG` (default: today's date `YYYYMMDD`) |
 | `--latest` | Also tag the image as `:latest` |
 | `--tag-sha` | Also tag with the short git commit SHA |
@@ -257,7 +257,7 @@ These apply to `build`, `push`, `tar`, and `run`.
 | Flag | Meaning |
 |---|---|
 | `--cache` | Enable local layer caching (`.buildx-cache`) |
-| `--cache-registry <REF>` | Registry-backed cache (`type=registry`) — shareable across machines/CI |
+| `--cache-registry <REF>` | Registry-backed cache (`type=registry`) — shareable across machines/CI. **Repeatable and/or comma-separated** (e.g. `--cache-registry r1,r2`); each is attached as both a `--cache-from` and `--cache-to` source. |
 | `--cache-gha` | GitHub Actions cache backend (`type=gha`) |
 | `--no-cache` | Disable all build cache |
 | `--pull` | Always attempt to pull a newer base image |
@@ -279,6 +279,16 @@ Inspect exactly what will run before committing to it:
 ```bash
 ibx push --name my-svc --registry docker.io/me \
   --platform linux/amd64,linux/arm64 --latest --tag-sha --dry-run
+```
+
+Push the **same tags to multiple registries** in one build — comma-separated or
+repeatable, e.g. `--registry docker.io/me,ghcr.io/me` (or
+`--registry docker.io/me --registry ghcr.io/me`):
+
+```bash
+ibx push --name my-svc --registry docker.io/me,ghcr.io/me \
+  --platform linux/amd64,linux/arm64 --tag v1 --dry-run
+# → -t docker.io/me/my-svc:v1 -t ghcr.io/me/my-svc:v1  (--push)
 ```
 
 To preview **every** output mode at once (build→load, push, and tar) without
@@ -387,7 +397,7 @@ Variables understood:
 | Variable | Required | Default | Notes |
 |---|---|---|---|
 | `IBX_IMAGE_NAME` | **yes** | — | Image/repository name |
-| `IBX_REGISTRY` | no | — | Registry prefix (e.g. `docker.io/myuser`); overridden by `--registry` |
+| `IBX_REGISTRY` | no | — | Registry prefix (e.g. `docker.io/myuser`); **comma-separated** to push to multiple registries (e.g. `docker.io/u,ghcr.io/u`); overridden by `--registry` |
 | `IBX_IMAGE_TAG` | no | today's date | Overridden by `--tag`; accepts comma-separated tags (e.g. `1,2,3`) |
 | `IBX_IMAGE_PLATFORM` | push/tar | — | e.g. `linux/amd64` |
 | `IBX_DOCKER_TAR` | no | `app.tar` | Default tar name for `ibx tar` |
