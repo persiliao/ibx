@@ -83,6 +83,10 @@ pub enum Commands {
 
     /// Generate (or install) a shell completion script
     Completions(CompletionsArgs),
+
+    /// Generate a best-practice docker-compose.yml from `.ibx` and one-click update/recreate the service
+    #[command(alias = "c")]
+    Compose(ComposeCmd),
 }
 
 /// Options shared by `build`, `push`, `tar`, and `run`.
@@ -453,4 +457,78 @@ pub struct InitArgs {
     /// Target directory for the generated .ibx file
     #[arg(long)]
     pub dir: Option<PathBuf>,
+}
+
+/// `ibx compose` generates a best-practice `docker-compose.yml` from the `.ibx`
+/// config and runs one-click `pull` + `up --force-recreate` to refresh the
+/// running service. The shared options are flattened onto `ComposeCmd` (so
+/// `ibx compose --file x up` works) and repeated on each subcommand (mirrors the
+/// `builder` pattern).
+#[derive(Args, Debug, Clone, Default)]
+pub struct ComposeArgs {
+    /// Path to the docker-compose file (default: docker-compose.yml)
+    #[arg(short = 'f', long, default_value = "docker-compose.yml")]
+    pub file: PathBuf,
+
+    /// Override the image/repository name (defaults to `IBX_IMAGE_NAME`)
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Override the registry prefix (defaults to the first `IBX_REGISTRY`);
+    /// single value, used as the compose `image:` host
+    #[arg(long)]
+    pub registry: Option<String>,
+
+    /// Override the image tag used in the compose file (defaults to `latest`
+    /// if present in `IBX_IMAGE_TAG`, otherwise the first tag)
+    #[arg(long)]
+    pub tag: Option<String>,
+
+    /// Ports to publish, comma-separated `host:container` (e.g. `8080:80,9090:90`).
+    /// Overrides `IBX_COMPOSE_PORTS`
+    #[arg(long, value_name = "MAP")]
+    pub ports: Option<String>,
+
+    /// Volumes to mount, comma-separated (e.g. `./data:/app/data`). Overrides
+    /// `IBX_COMPOSE_VOLUMES`
+    #[arg(long, value_name = "MOUNT")]
+    pub volumes: Option<String>,
+
+    /// Env file(s) to inject via `env_file:`, comma-separated (e.g. `.env`).
+    /// Overrides `IBX_COMPOSE_ENV_FILE`
+    #[arg(long, value_name = "FILE")]
+    pub env_file: Option<String>,
+
+    /// Overwrite an existing compose file without prompting (used by `init`)
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// `ibx compose` groups the compose subcommands. With no subcommand (e.g.
+/// `ibx compose`) it behaves like `up` (one-click update + recreate).
+#[derive(Args, Debug, Clone)]
+pub struct ComposeCmd {
+    #[command(subcommand)]
+    pub command: Option<ComposeSubcommand>,
+
+    /// Shared compose options (used when no subcommand is given)
+    #[command(flatten)]
+    pub args: ComposeArgs,
+}
+
+/// Subcommands of `ibx compose`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum ComposeSubcommand {
+    /// Generate a best-practice docker-compose.yml from the `.ibx` config
+    /// (alias: gen)
+    #[command(alias = "gen")]
+    Init(ComposeArgs),
+
+    /// Pull the latest image and recreate the service — one-click update
+    /// (alias: u)
+    #[command(alias = "u")]
+    Up(ComposeArgs),
+
+    /// Stop and remove the service (`docker compose down`)
+    Down(ComposeArgs),
 }

@@ -215,6 +215,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `doctor` | — | Check Docker / buildx / config health |
 | `config` | `user` / `daemon` / `all` | Host configuration helpers: `ibx config user` (Linux only) adds the current user to the `docker` group; `ibx config daemon` edits common daemon params (`--registry-mirror`, `--insecure-registry`, `--data-root`, `--log-driver`, `--log-max-size`, `--log-max-file`, `--dns`, `--storage-driver`, `--cgroup-driver`) on **all platforms** — Linux uses `/etc/docker/daemon.json`, macOS/Windows edit Docker Desktop `settings.json`; `ibx config` (no sub) runs both |
 | `completions` | — | Install a shell completion script (auto-detects `$SHELL`; `--print` to stdout) |
+| `compose` | `c` | Generate a best-practice `docker-compose.yml` from `.ibx` and one-click update/recreate the service (`init` / `up` / `down`; `up` is the default) |
 | `help`   | — | Show help (also `--help`) |
 
 `build` / `push` / `tar` run a pre-flight `doctor` check and abort if the
@@ -374,6 +375,53 @@ ibx scan docker.io/me/app:prod                 # docker scout CVE scan
 ibx completions                                 # auto-detect shell and install completion
 ibx completions zsh --print                      # print the zsh completion script only
 ```
+
+### Compose
+
+`ibx compose` turns your `.ibx` config into a best-practice `docker-compose.yml`
+and can refresh a running service in one command. It reads the same config keys
+as the build commands (`IBX_IMAGE_NAME`, `IBX_REGISTRY`, `IBX_IMAGE_TAG`) plus a
+few compose-specific ones, and every CLI flag overrides its config counterpart.
+
+| Subcommand | Aliases | Description |
+|---|---|---|
+| `init`  | `gen` | Generate `docker-compose.yml` from `.ibx` (prompts before overwriting; `--force` to skip the prompt) |
+| `up`    | `u` | **One-click update:** generate the file if missing, `docker compose pull`, then `up -d --force-recreate` |
+| `down`  | — | Stop and remove the service (`docker compose down --remove-orphans`) |
+
+`ibx compose` with no subcommand defaults to `up`, so the whole refresh loop is a
+single command:
+
+```bash
+ibx compose                       # = ibx compose up: generate (if needed) → pull → recreate
+ibx compose init                  # just (re)generate docker-compose.yml
+ibx compose init --ports 8080:80 --volumes ./data:/app/data --env-file .env
+ibx compose up -f docker-compose.yml
+ibx compose down
+```
+
+**Image reference resolution.** The compose `image:` is `[registry/]name:tag`:
+the registry is the **first** entry of `IBX_REGISTRY` (or `--registry`), and the
+tag is `--tag` if given, otherwise `latest` when it appears in `IBX_IMAGE_TAG`
+(the common rolling-update case), otherwise the first `IBX_IMAGE_TAG` value. For
+a service that tracks the newest build, tag your image with `:latest`
+(`ibx push --latest`) and the generated compose will reference `:latest`.
+
+**Best practices applied automatically:** `restart: unless-stopped`, `init: true`,
+`no-new-privileges` security opt, bounded `json-file` logging (`max-size: 10m`,
+`max-file: 3`), a stable project `name:`, an isolated `default` network, and a
+commented healthcheck scaffold to fill in. Configured `ports` / `volumes` /
+`env_file` are emitted as active entries; when absent they are left as commented
+templates you can uncomment.
+
+Compose-specific config keys (all optional):
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `IBX_COMPOSE_PORTS` | no | — | Comma-separated `host:container` port mappings (e.g. `8080:80,9090:90`) |
+| `IBX_COMPOSE_VOLUMES` | no | — | Comma-separated volume mounts (e.g. `./data:/app/data`) |
+| `IBX_COMPOSE_ENV_FILE` | no | — | Comma-separated env file paths injected via `env_file:` (e.g. `.env`) |
+
 
 ---
 

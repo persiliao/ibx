@@ -591,7 +591,7 @@ pub fn preview_build(opts: &BuildOpts, default_tar: &Path) -> Result<()> {
 }
 
 /// Render a `Command` as a copy-pasteable shell string (best effort).
-fn render_cmd(cmd: &Command) -> String {
+pub fn render_cmd(cmd: &Command) -> String {
     let mut parts = vec![cmd.get_program().to_string_lossy().to_string()];
     for a in cmd.get_args() {
         let s = a.to_string_lossy();

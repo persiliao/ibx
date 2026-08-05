@@ -16,3 +16,15 @@ IBX_IMAGE_PLATFORM=linux/amd64
 
 # Default output tar name for `ibx tar`
 # IBX_DOCKER_TAR=app.tar
+
+# ---- Compose (ibx compose init / up) ----
+# These are OPTIONAL and only used when generating a docker-compose.yml.
+# Publish ports (comma-separated host:container), e.g.:
+# IBX_COMPOSE_PORTS=8080:80,9090:90
+# Mount volumes (comma-separated), e.g.:
+# IBX_COMPOSE_VOLUMES=./data:/app/data
+# Inject env files (comma-separated), e.g.:
+# IBX_COMPOSE_ENV_FILE=.env
+# The compose image tag defaults to `latest` if present in IBX_IMAGE_TAG,
+# otherwise the first IBX_IMAGE_TAG value (override per-run with --tag).
+

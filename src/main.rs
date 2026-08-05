@@ -6,6 +6,7 @@
 mod cli;
 mod clock;
 mod commands;
+mod compose;
 mod config;
 mod docker;
 mod logger;
@@ -73,6 +74,12 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Doctor) => commands::doctor(None, None),
         Some(Commands::Config(cmd)) => commands::config(&cmd),
         Some(Commands::Completions(args)) => commands::completions(&args),
+        Some(Commands::Compose(cmd)) => match cmd.command {
+            Some(cli::ComposeSubcommand::Init(args)) => compose::init(&args),
+            Some(cli::ComposeSubcommand::Up(args)) => compose::up(&args),
+            Some(cli::ComposeSubcommand::Down(args)) => compose::down(&args),
+            None => compose::up(&cmd.args),
+        },
         None => {
             Cli::command()
                 .print_long_help()
