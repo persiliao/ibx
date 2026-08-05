@@ -11,6 +11,8 @@ use crate::config;
 use crate::docker;
 use crate::logger;
 use anyhow::{anyhow, bail, Context, Result};
+use clap::Arg;
+use clap::Command as ClapCommand;
 use clap::CommandFactory;
 use std::io::Write;
 use std::path::Path;
@@ -659,7 +661,29 @@ pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
 }
 
 pub fn completions(args: &CompletionsArgs) -> Result<()> {
-    let mut cmd = Cli::command();
+    // Build the Command used for completion generation. `clap_complete` does
+    // not honour `hide(true)` for the enumerated subcommand list, so we
+    // physically remove the `completions` subcommand here: it should not be
+    // offered as an auto-complete target. It stays visible in `ibx --help` and
+    // remains fully usable, because the real parsing/help path builds a fresh
+    // `Cli::command()` that still contains it.
+    let mut full = Cli::command();
+    // Take ownership of every subcommand (leaving a default in the original
+    // slot), then drop `completions`.
+    let subcommands: Vec<ClapCommand> = full
+        .get_subcommands_mut()
+        .map(|s| std::mem::take(s))
+        .filter(|s| s.get_name() != "completions")
+        .collect();
+    // Carry the root-level (global) args forward so flag completion still works.
+    let root_args: Vec<Arg> = full.get_arguments().cloned().collect();
+    let mut cmd = ClapCommand::new(env!("CARGO_PKG_NAME"));
+    for a in root_args {
+        cmd = cmd.arg(a);
+    }
+    for s in subcommands {
+        cmd = cmd.subcommand(s);
+    }
     let name = cmd.get_name().to_string();
 
     // Resolve target shell: explicit arg wins, otherwise detect from $SHELL.
