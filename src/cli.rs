@@ -499,6 +499,16 @@ pub struct ComposeArgs {
     #[arg(long, value_name = "FILE")]
     pub env_file: Option<String>,
 
+    /// CPU limit for the service, e.g. `1.0` or `0.5` (Compose `deploy.resources.limits.cpus`).
+    /// Overrides `IBX_COMPOSE_CPU` (default: `1.0`)
+    #[arg(long, value_name = "CPUS")]
+    pub cpu: Option<String>,
+
+    /// Memory limit for the service, e.g. `512m` or `1g` (Compose `deploy.resources.limits.memory`).
+    /// Overrides `IBX_COMPOSE_MEMORY` (default: `512m`)
+    #[arg(long, value_name = "SIZE")]
+    pub memory: Option<String>,
+
     /// Overwrite an existing compose file without prompting (used by `init`)
     #[arg(long)]
     pub force: bool,

@@ -103,6 +103,26 @@ fn resolve_list(args: &ComposeArgs, flag: ListFlag) -> Vec<String> {
     }
 }
 
+/// Resolve a scalar field: the CLI flag wins, otherwise the config key,
+/// falling back to `default`. Used for `cpu` / `memory` limits.
+fn resolve_scalar(flag: Option<String>, key: &str, default: &str) -> String {
+    match flag {
+        Some(s) => {
+            let t = s.trim().to_string();
+            if t.is_empty() {
+                default.to_string()
+            } else {
+                t
+            }
+        }
+        None => config::load_config()
+            .get_owned(key)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default.to_string()),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ListFlag {
     Ports,
@@ -114,15 +134,18 @@ enum ListFlag {
 ///
 /// Active `ports`/`volumes`/`env_file` sections are emitted only when
 /// configured; otherwise commented scaffolds are included so the user can fill
-/// them in. Security and operability best practices are always applied:
-/// `restart: unless-stopped`, `init: true`, `no-new-privileges`, bounded
-/// `json-file` logging, and a commented healthcheck template.
+/// them in. Defaults always applied: CPU/memory limits via
+/// `deploy.resources.limits`, `restart: unless-stopped`, `init: true`,
+/// `no-new-privileges`, bounded `json-file` logging, and a commented
+/// healthcheck template.
 fn render_compose(
     name: &str,
     image_ref: &str,
     ports: &[String],
     volumes: &[String],
     env_file: &[String],
+    cpu: &str,
+    memory: &str,
 ) -> String {
     let mut s = String::new();
     s.push_str("# docker-compose.yml\n");
@@ -142,6 +165,19 @@ fn render_compose(
     s.push_str("    restart: unless-stopped\n");
     s.push_str("    init: true\n");
     s.push_str("    security_opt:\n      - no-new-privileges:true\n");
+
+    // Resource limits — always applied so a runaway container can't starve the
+    // host. Emitted as `deploy.resources.limits` (honoured by Docker Compose v2
+    // for `docker compose up`, no Swarm required). `cpus` is numeric when it
+    // parses as f64, otherwise quoted; `memory` is always a quoted size string.
+    let cpu_yaml = if cpu.parse::<f64>().is_ok() {
+        cpu.to_string()
+    } else {
+        format!("\"{}\"", cpu)
+    };
+    s.push_str("    deploy:\n      resources:\n        limits:\n");
+    s.push_str(&format!("          cpus: {}\n", cpu_yaml));
+    s.push_str(&format!("          memory: \"{}\"\n", memory));
 
     if !ports.is_empty() {
         s.push_str("    ports:\n");
@@ -206,8 +242,18 @@ fn write_compose(args: &ComposeArgs) -> Result<()> {
     let ports = resolve_list(args, ListFlag::Ports);
     let volumes = resolve_list(args, ListFlag::Volumes);
     let env_file = resolve_list(args, ListFlag::EnvFile);
+    let cpu = resolve_scalar(args.cpu.clone(), "IBX_COMPOSE_CPU", "1.0");
+    let memory = resolve_scalar(args.memory.clone(), "IBX_COMPOSE_MEMORY", "512m");
 
-    let content = render_compose(&name, &image_ref, &ports, &volumes, &env_file);
+    let content = render_compose(
+        &name,
+        &image_ref,
+        &ports,
+        &volumes,
+        &env_file,
+        &cpu,
+        &memory,
+    );
     std::fs::write(&args.file, &content)
         .with_context(|| format!("failed to write {}", args.file.display()))?;
     logger::success(&format!("Compose file written to {}", args.file.display()));

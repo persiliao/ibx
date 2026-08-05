@@ -25,6 +25,10 @@ IBX_IMAGE_PLATFORM=linux/amd64
 # IBX_COMPOSE_VOLUMES=./data:/app/data
 # Inject env files (comma-separated), e.g.:
 # IBX_COMPOSE_ENV_FILE=.env
+# CPU / memory limits (Compose deploy.resources.limits); override per-run with
+# --cpu / --memory. Defaults are 1.0 CPU and 512m memory.
+# IBX_COMPOSE_CPU=1.0
+# IBX_COMPOSE_MEMORY=512m
 # The compose image tag defaults to `latest` if present in IBX_IMAGE_TAG,
 # otherwise the first IBX_IMAGE_TAG value (override per-run with --tag).
 

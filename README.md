@@ -396,6 +396,7 @@ single command:
 ibx compose                       # = ibx compose up: generate (if needed) → pull → recreate
 ibx compose init                  # just (re)generate docker-compose.yml
 ibx compose init --ports 8080:80 --volumes ./data:/app/data --env-file .env
+ibx compose init --cpu 2.0 --memory 1g   # override the default CPU/memory limits
 ibx compose up -f docker-compose.yml
 ibx compose down
 ```
@@ -409,8 +410,10 @@ a service that tracks the newest build, tag your image with `:latest`
 
 **Best practices applied automatically:** `restart: unless-stopped`, `init: true`,
 `no-new-privileges` security opt, bounded `json-file` logging (`max-size: 10m`,
-`max-file: 3`), a stable project `name:`, an isolated `default` network, and a
-commented healthcheck scaffold to fill in. Configured `ports` / `volumes` /
+`max-file: 3`), a stable project `name:`, an isolated `default` network, a
+commented healthcheck scaffold to fill in, and **resource limits** via
+`deploy.resources.limits` (`cpus` default `1.0`, `memory` default `512m`) so a
+runaway container cannot starve the host. Configured `ports` / `volumes` /
 `env_file` are emitted as active entries; when absent they are left as commented
 templates you can uncomment.
 
@@ -421,6 +424,8 @@ Compose-specific config keys (all optional):
 | `IBX_COMPOSE_PORTS` | no | — | Comma-separated `host:container` port mappings (e.g. `8080:80,9090:90`) |
 | `IBX_COMPOSE_VOLUMES` | no | — | Comma-separated volume mounts (e.g. `./data:/app/data`) |
 | `IBX_COMPOSE_ENV_FILE` | no | — | Comma-separated env file paths injected via `env_file:` (e.g. `.env`) |
+| `IBX_COMPOSE_CPU` | no | `1.0` | CPU limit (`deploy.resources.limits.cpus`); override with `--cpu` |
+| `IBX_COMPOSE_MEMORY` | no | `512m` | Memory limit (`deploy.resources.limits.memory`); override with `--memory` |
 
 
 ---
