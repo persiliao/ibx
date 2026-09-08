@@ -469,7 +469,7 @@ IBX_IMAGE_NAME=my-svc
 # Registry prefix for push/tag; CLI --registry overrides this.
 # Comma-separated values push to multiple registries at once.
 # IBX_REGISTRY=docker.io/myuser
-# IBX_IMAGE_TAG=$(date +%Y%m%d)
+IBX_IMAGE_TAG=latest
 IBX_IMAGE_PLATFORM=linux/amd64,linux/arm64
 ```
 

@@ -382,7 +382,7 @@ pub fn init(args: &InitArgs) -> Result<()> {
             "# Registry prefix for push/tag; CLI --registry overrides this.\n",
             "# Comma-separated values push to multiple registries at once.\n",
             "# IBX_REGISTRY=docker.io/myuser\n",
-            "# IBX_IMAGE_TAG=$(date +%Y%m%d)\n",
+            "IBX_IMAGE_TAG=latest\n",
             "IBX_IMAGE_PLATFORM=linux/amd64,linux/arm64\n"
         ),
         stamp, args.name
