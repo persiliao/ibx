@@ -164,7 +164,9 @@ pub struct BuildArgs {
     #[arg(long)]
     pub network: Option<String>,
 
-    /// Target platform(s), comma-separated, e.g. linux/amd64,linux/arm64
+    /// Target platform(s), comma-separated, e.g. linux/amd64,linux/arm64.
+    /// For `ibx build` (local load) this overrides the native default; the
+    /// `IBX_IMAGE_PLATFORM` config is ignored in that mode.
     #[arg(long)]
     pub platform: Option<String>,
 

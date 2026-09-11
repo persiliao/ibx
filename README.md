@@ -251,7 +251,7 @@ These apply to `build`, `push`, `tar`, and `run`.
 | `--ssh <SPEC>` | SSH agent/key to forward, e.g. `default` (repeatable) |
 | `--add-host <HOST:IP>` | Extra `/etc/hosts` entry (repeatable) |
 | `--network <MODE>` | Networking mode for `RUN` instructions |
-| `--platform <PLAT>` | Target platform(s), comma-separated (required for `push`/`tar`) |
+| `--platform <PLAT>` | Target platform(s), comma-separated. For `ibx build` (local load) this overrides the native default and `IBX_IMAGE_PLATFORM` is ignored in that mode. |
 
 **Cache & output**
 
@@ -452,7 +452,7 @@ Variables understood:
 | `IBX_IMAGE_NAME` | **yes** | — | Image/repository name |
 | `IBX_REGISTRY` | no | — | Registry prefix (e.g. `docker.io/myuser`); **comma-separated** to push to multiple registries (e.g. `docker.io/u,ghcr.io/u`); overridden by `--registry` |
 | `IBX_IMAGE_TAG` | no | today's date | Overridden by `--tag`; accepts comma-separated tags (e.g. `1,2,3`) |
-| `IBX_IMAGE_PLATFORM` | push/tar | — | e.g. `linux/amd64` |
+| `IBX_IMAGE_PLATFORM` | push/tar | — | e.g. `linux/amd64`; **ignored by `ibx build`** (which targets the host's native arch unless `--platform` is given) |
 | `IBX_DOCKER_TAR` | no | `app.tar` | Default tar name for `ibx tar` |
 
 > `ibx` forwards **only** the parameters you pass on the CLI (or via the `.ibx`

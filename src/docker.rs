@@ -259,6 +259,23 @@ pub fn dangling_ids() -> Result<Vec<String>> {
 /// comma-separated tags (e.g. `1,2,3` expands to three tags). Each entry is
 /// split, trimmed, and empty segments are skipped; the final list is
 /// de-duplicated.
+/// The host's own Docker target platform, e.g. `linux/arm64` on Apple Silicon
+/// or `linux/amd64` on an x86_64 machine. Container builds always target Linux,
+/// so the OS part is fixed to `linux` regardless of the host OS.
+fn native_platform() -> String {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "arm" => "arm/v7",
+        "i686" | "x86" => "386",
+        "riscv64" => "riscv64",
+        "powerpc64" => "ppc64le",
+        "s390x" => "s390x",
+        other => other,
+    };
+    format!("linux/{}", arch)
+}
+
 fn resolve_tags(opts: &BuildOpts) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     let mut push = |t: String| {
@@ -343,7 +360,14 @@ pub fn build_buildx_cmd(
     };
 
     let env_platform = cfg.get_owned("IBX_IMAGE_PLATFORM");
-    let platform = opts.platform.clone().or(env_platform);
+    // Local `build`/`load` targets the host's own architecture: ignore the
+    // configured (possibly multi-arch) `IBX_IMAGE_PLATFORM` and default to the
+    // native platform. An explicit `--platform` still wins if the user pins one.
+    let platform = if matches!(mode, BuildMode::Load) {
+        opts.platform.clone().or_else(|| Some(native_platform()))
+    } else {
+        opts.platform.clone().or(env_platform)
+    };
 
     // Platform is required for push/tar, optional for local load builds.
     if !matches!(mode, BuildMode::Load) && platform.is_none() {
