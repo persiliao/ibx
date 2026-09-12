@@ -54,6 +54,7 @@ pub struct BuildOpts {
     pub tag_branch: bool,
     pub git: bool,
     pub registry: Vec<String>,
+    pub org: Option<String>,
     pub file: Option<std::path::PathBuf>,
     pub context: std::path::PathBuf,
     pub target: Option<String>,
@@ -394,14 +395,35 @@ pub fn build_buildx_cmd(
         }
     }
 
-    // One tag base per registry; fall back to the bare image name when no
-    // registry is configured (local load / tar builds).
+    // Organization / namespace: the CLI `--org` flag wins over `IBX_ORG`.
+    // Joined as `[registry/][org/]name` when building a tag base.
+    let org = opts.org.clone().or_else(|| cfg.get_owned("IBX_ORG"));
+
+    // One tag base per registry; the org namespace is inserted between the
+    // registry and the image name when present. Fall back to `org/name` (or the
+    // bare image name) when no registry is configured (local load / tar builds).
     let tag_bases: Vec<String> = if registries.is_empty() {
-        vec![app_name.clone()]
+        match &org {
+            Some(o) => vec![format!(
+                "{}/{}",
+                o.trim_start_matches('/').trim_end_matches('/'),
+                app_name
+            )],
+            None => vec![app_name.clone()],
+        }
     } else {
         registries
             .iter()
-            .map(|reg| format!("{}/{}", reg.trim_end_matches('/'), app_name))
+            .map(|reg| {
+                let mut base = reg.trim_end_matches('/').to_string();
+                if let Some(o) = &org {
+                    let o = o.trim_start_matches('/').trim_end_matches('/');
+                    if !o.is_empty() {
+                        base = format!("{}/{}", base, o);
+                    }
+                }
+                format!("{}/{}", base, app_name)
+            })
             .collect()
     };
 

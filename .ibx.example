@@ -1,14 +1,16 @@
 # Docker buildx configuration (example)
 # Copy to .ibx and adjust. Run `ibx doctor` to validate.
 IBX_IMAGE_NAME=my-app
-# Registry prefix for push/tag; CLI --registry overrides this, e.g.:
-# IBX_REGISTRY=docker.io/myuser
+# Registry host for push/tag; CLI --registry overrides this, e.g.:
+# IBX_REGISTRY=docker.io
 # Comma-separated values push to multiple registries at once, e.g.:
-# IBX_REGISTRY=docker.io/myuser,ghcr.io/myuser
+# IBX_REGISTRY=docker.io,ghcr.io
+# Organization / namespace under the registry; CLI --org overrides this, e.g.:
+# IBX_ORG=myuser
 # IBX_IMAGE_TAG=$(date +%Y%m%d)
 # Comma-separated tags build multiple images at once, e.g.:
 # IBX_IMAGE_TAG=1,2,3
-IBX_IMAGE_PLATFORM=linux/amd64
+IBX_IMAGE_PLATFORM=linux/amd64,linux/arm64
 
 # Any build arg is forwarded verbatim with `--build-arg`. ibx does NOT inject
 # implicit build args — pass them explicitly, e.g.:

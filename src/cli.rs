@@ -118,11 +118,18 @@ pub struct BuildArgs {
     #[arg(long)]
     pub git: bool,
 
-    /// Registry prefix, e.g. docker.io/myuser (CLI overrides the `IBX_REGISTRY` config value).
-    /// Repeatable and/or comma-separated: `--registry a.io/u,b.io/u` or
-    /// `--registry a.io/u --registry b.io/u` pushes the same tags to every registry listed.
+    /// Registry host, e.g. docker.io or ghcr.io (CLI overrides the `IBX_REGISTRY`
+    /// config value). The org/namespace is a separate `--org` flag. Repeatable
+    /// and/or comma-separated: `--registry a.io,b.io` or `--registry a.io
+    /// --registry b.io` pushes the same tags to every registry listed.
     #[arg(long)]
     pub registry: Vec<String>,
+
+    /// Organization / namespace under the registry (e.g. `myuser` in
+    /// `docker.io/myuser/my-svc`). CLI `--org` overrides `IBX_ORG`. Joined as
+    /// `[registry/][org/]name`; only meaningful when a registry is set.
+    #[arg(long)]
+    pub org: Option<String>,
 
     /// Path to the Dockerfile (docker buildx -f)
     #[arg(short = 'f', long)]
@@ -480,6 +487,11 @@ pub struct ComposeArgs {
     /// single value, used as the compose `image:` host
     #[arg(long)]
     pub registry: Option<String>,
+
+    /// Override the organization / namespace (defaults to `IBX_ORG`); joined as
+    /// `[registry/][org/]name`
+    #[arg(long)]
+    pub org: Option<String>,
 
     /// Override the image tag used in the compose file (defaults to `latest`
     /// if present in `IBX_IMAGE_TAG`, otherwise the first tag)

@@ -14,12 +14,13 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::io::Write;
 use std::path::Path;
 
-/// Resolve the image reference (`[registry/]name:tag`) for the compose file.
+/// Resolve the image reference (`[registry/][org/]name:tag`) for the compose file.
 ///
 /// Name: `--name` overrides `IBX_IMAGE_NAME` (required). Registry: `--registry`
 /// overrides the first comma-separated `IBX_REGISTRY` entry (compose supports a
-/// single image host). Tag: `--tag` overrides; otherwise prefer `latest` when it
-/// appears in `IBX_IMAGE_TAG` (the common rolling-update case), else the first
+/// single image host). Org: `--org` overrides `IBX_ORG`, joined between the
+/// registry and the name. Tag: `--tag` overrides; otherwise prefer `latest` when
+/// it appears in `IBX_IMAGE_TAG` (the common rolling-update case), else the first
 /// tag; falls back to `latest`.
 fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
     let cfg = config::load_config();
@@ -36,6 +37,18 @@ fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
     let registry = match &args.registry {
         Some(r) => first_split(r),
         None => cfg.get_owned("IBX_REGISTRY").and_then(|r| first_split(&r)),
+    };
+
+    let org = match &args.org {
+        Some(o) => {
+            let t = o.trim().to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        }
+        None => cfg.get_owned("IBX_ORG").map(|s| s.trim().to_string()),
     };
 
     let tag = match &args.tag {
@@ -57,10 +70,27 @@ fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
         }
     };
 
-    let base = match registry {
-        Some(reg) => format!("{}/{}", reg.trim_end_matches('/'), app_name),
-        None => app_name.clone(),
+    let reg_host = registry.as_deref().map(|r| r.trim_end_matches('/').to_string());
+    let has_registry = reg_host.is_some();
+
+    let mut base = if has_registry {
+        reg_host.clone().unwrap()
+    } else {
+        app_name.clone()
     };
+    if let Some(o) = &org {
+        let o = o.trim_start_matches('/').trim_end_matches('/');
+        if !o.is_empty() {
+            base = if has_registry {
+                format!("{}/{}", base, o)
+            } else {
+                format!("{}/{}", o, app_name)
+            };
+        }
+    }
+    if has_registry {
+        base = format!("{}/{}", base, app_name);
+    }
     Ok(format!("{}:{}", base, tag))
 }
 
@@ -154,7 +184,7 @@ fn render_compose(
         crate::clock::local_datetime()
     ));
     s.push_str(
-        "# Source of truth: your .ibx config (IBX_IMAGE_NAME, IBX_REGISTRY, IBX_IMAGE_TAG, ...)\n",
+        "# Source of truth: your .ibx config (IBX_IMAGE_NAME, IBX_REGISTRY, IBX_ORG, IBX_IMAGE_TAG, ...)\n",
     );
     s.push_str("# Edit freely; re-run `ibx compose init` to regenerate from .ibx.\n\n");
     s.push_str(&format!("name: {}\n\n", name));
