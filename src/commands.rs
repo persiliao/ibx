@@ -109,14 +109,32 @@ pub fn doctor(image_name: Option<&str>, image_tag: Option<&str>) -> Result<()> {
     }
 
     // Print every parameter currently loaded from the .ibx file so the user can
-    // verify exactly what `ibx` will use. Sorted for stable, scannable output.
+    // verify exactly what `ibx` will use. Ordered by config priority
+    // (registry -> org -> image name -> tag -> platform), with any other
+    // parameters following in alphabetical order for stable, scannable output.
     if cfg.path.is_some() {
         if cfg.vars.is_empty() {
             logger::info("Config file contains no parameters");
         } else {
             logger::info(&format!("Config parameters ({}):", cfg.vars.len()));
+            let priority = [
+                "IBX_REGISTRY",
+                "IBX_ORG",
+                "IBX_IMAGE_NAME",
+                "IBX_IMAGE_TAG",
+                "IBX_IMAGE_PLATFORM",
+            ];
             let mut keys: Vec<&String> = cfg.vars.keys().collect();
-            keys.sort();
+            keys.sort_by(|a, b| {
+                let pa = priority.iter().position(|p| p == a);
+                let pb = priority.iter().position(|p| p == b);
+                match (pa, pb) {
+                    (Some(x), Some(y)) => x.cmp(&y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => a.cmp(b),
+                }
+            });
             for k in keys {
                 logger::info(&format!("  {} = {}", k, cfg.vars[k]));
             }
