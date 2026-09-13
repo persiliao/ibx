@@ -191,7 +191,6 @@ fn render_compose(
     s.push_str("services:\n");
     s.push_str(&format!("  {}:\n", name));
     s.push_str(&format!("    image: {}\n", image_ref));
-    s.push_str(&format!("    container_name: {}\n", name));
     s.push_str("    restart: unless-stopped\n");
     s.push_str("    init: true\n");
     s.push_str("    security_opt:\n      - no-new-privileges:true\n");
@@ -250,8 +249,6 @@ fn render_compose(
     s.push_str("      options:\n");
     s.push_str("        max-size: \"10m\"\n");
     s.push_str("        max-file: \"3\"\n");
-
-    s.push_str(&format!("\nnetworks:\n  default:\n    name: {}_net\n", name));
     s
 }
 
