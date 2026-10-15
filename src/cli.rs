@@ -302,6 +302,23 @@ pub struct BuilderArgs {
     #[arg(long, default_value = "docker-container")]
     pub driver: String,
 
+    /// BuildKit node name (default: <name>0)
+    #[arg(long)]
+    pub node: Option<String>,
+
+    /// Network of the BuildKit container itself, e.g. host or bridge
+    /// (docker-container only). host lets pulls, registry mirrors and proxies
+    /// reachable from the host work inside the builder. Pass an empty value
+    /// (--network=) to omit the driver-opt.
+    #[arg(long, default_value = "host")]
+    pub network: String,
+
+    /// Platforms the builder advertises, e.g. linux/amd64,linux/arm64
+    /// (docker-container only). Defaults to IBX_IMAGE_PLATFORM from the .ibx
+    /// file; the build itself always uses the host's native platform.
+    #[arg(long)]
+    pub platform: Option<String>,
+
     /// Hard cache ceiling / GC reserved space, e.g. 5GB (gcreservedspace and
     /// the `all=true` policy's reservedSpace). Values above 10GB trigger a
     /// warning.
@@ -321,11 +338,11 @@ pub struct BuilderArgs {
     #[arg(long)]
     pub config: Option<PathBuf>,
 
-    /// Do not set the new builder as the current default (buildx create --use)
+    /// Do not set the new builder as the current default (buildx use)
     #[arg(long)]
     pub no_use: bool,
 
-    /// Skip bootstrapping the builder (buildx create --bootstrap)
+    /// Do not start the builder after creating it (buildx inspect --bootstrap)
     #[arg(long)]
     pub no_bootstrap: bool,
 }

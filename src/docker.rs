@@ -6,7 +6,7 @@
 
 use crate::{config, logger};
 use anyhow::{anyhow, bail, Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const IBX_BUILDER_NAME: &str = "multi";
@@ -141,31 +141,101 @@ pub fn remove_builder(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn create_builder(
-    name: &str,
-    driver: &str,
-    use_default: bool,
-    bootstrap: bool,
-    config_path: Option<&Path>,
-) -> Result<()> {
-    let mut cmd = Command::new("docker");
-    cmd.args(["buildx", "create", "--name", name, "--driver", driver]);
-    if let Some(cfg) = config_path {
-        cmd.arg("--config").arg(cfg);
-    }
-    if use_default {
-        cmd.arg("--use");
-    }
-    if bootstrap {
-        cmd.arg("--bootstrap");
-    }
+/// Run `cmd`, failing with `what` in the message when it cannot start or
+/// exits non-zero.
+fn run(cmd: &mut Command, what: &str) -> Result<()> {
     let status = cmd
         .status()
-        .context("failed to spawn `docker buildx create`")?;
+        .with_context(|| format!("failed to spawn `{}`", what))?;
     if !status.success() {
-        bail!("failed to create buildx builder '{}'", name);
+        bail!("`{}` failed (exit status: {})", what, status);
     }
     Ok(())
+}
+
+/// Everything `docker buildx create` needs, plus the two follow-up steps.
+#[derive(Debug, Clone)]
+pub struct CreateBuilderOpts {
+    pub name: String,
+    pub driver: String,
+    /// Node name for `--node`; buildx names the first node `<name>0`.
+    pub node: Option<String>,
+    /// Network of the BuildKit container itself (`--driver-opt network=`).
+    /// Only honoured by the `docker-container` driver.
+    pub network: Option<String>,
+    /// Comma-separated platforms the builder advertises (`--platform`).
+    /// Only honoured by the `docker-container` driver.
+    pub platforms: Option<String>,
+    /// `buildkitd.toml` handed to `--config`.
+    pub config_path: Option<PathBuf>,
+    /// Select the builder once created (`buildx use`).
+    pub use_builder: bool,
+    /// Start the BuildKit container once created (`buildx inspect --bootstrap`).
+    pub bootstrap: bool,
+}
+
+/// Create a builder the recommended way: create it, select it, bootstrap it.
+///
+/// ```text
+/// docker buildx create --name multi --driver docker-container \
+///   --driver-opt network=host --node multi0 --platform linux/amd64,linux/arm64
+/// docker buildx use multi
+/// docker buildx inspect --bootstrap multi
+/// ```
+///
+/// `network=host` puts the BuildKit container on the daemon's own network, so
+/// base-image pulls, registry mirrors and proxies reachable from the host also
+/// work inside the builder instead of timing out behind its NAT bridge.
+///
+/// Bootstrapping is a separate step on purpose: `create --bootstrap` reports a
+/// node that fails to start as a failed creation, while `inspect --bootstrap`
+/// keeps the created builder and prints why the node did not come up.
+pub fn create_builder(opts: &CreateBuilderOpts) -> Result<()> {
+    // The `docker` driver is a passthrough to the daemon and rejects both
+    // `--driver-opt network=` and `--platform`; only docker-container has a
+    // container whose network and platform list we can configure.
+    let container_driver = opts.driver == "docker-container";
+
+    let mut cmd = Command::new("docker");
+    cmd.args([
+        "buildx",
+        "create",
+        "--name",
+        &opts.name,
+        "--driver",
+        &opts.driver,
+    ]);
+    if let Some(cfg) = &opts.config_path {
+        cmd.arg("--config").arg(cfg);
+    }
+    if container_driver {
+        if let Some(network) = &opts.network {
+            cmd.arg("--driver-opt").arg(format!("network={}", network));
+        }
+        if let Some(platforms) = &opts.platforms {
+            cmd.arg("--platform").arg(platforms);
+        }
+    }
+    if let Some(node) = &opts.node {
+        cmd.arg("--node").arg(node);
+    }
+    run(&mut cmd, "docker buildx create")?;
+
+    if opts.use_builder {
+        use_builder(&opts.name)?;
+    }
+    if opts.bootstrap {
+        bootstrap_builder(&opts.name)?;
+    }
+    Ok(())
+}
+
+/// `docker buildx inspect --bootstrap <name>` — start the builder's node(s)
+/// and report their state (driver options, platforms, GC policy).
+pub fn bootstrap_builder(name: &str) -> Result<()> {
+    let mut cmd = Command::new("docker");
+    cmd.args(["buildx", "inspect", "--bootstrap", name]);
+    run(&mut cmd, "docker buildx inspect --bootstrap")
 }
 
 /// Render a `buildkitd.toml` that enables BuildKit automatic GC with the

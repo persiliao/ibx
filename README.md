@@ -322,6 +322,9 @@ ibx builder                                  # create-or-switch (no subcommand)
 ibx builder create                           # explicit create-or-switch
 ibx builder create --name ci --cache-max 8GB --cache-keep-duration 86400
 
+# builder plumbing: node name, BuildKit-container network, advertised platforms
+ibx builder create --node multi0 --network host --platform linux/amd64,linux/arm64
+
 # bring your own buildkitd.toml
 ibx builder create --config ./buildkitd.toml
 
@@ -361,6 +364,29 @@ recreate the builder to change limits.
 The recommended `--cache-max` ceiling is **10GB**. Specifying a larger value
 prints a warning and reminds you that the change only takes effect if you
 delete and recreate the builder (`docker buildx rm <name>`).
+
+On creation the builder itself follows the recommended `docker-container`
+incantation — the node name defaults to `<name>0`, the platform list to
+`IBX_IMAGE_PLATFORM`, and bootstrapping is its own step so a node that fails to
+start is reported as such instead of failing the creation:
+
+```bash
+docker buildx create --name multi --driver docker-container \
+  --driver-opt network=host --node multi0 --platform linux/amd64,linux/arm64 \
+  --config /tmp/ibx-buildkitd.toml
+docker buildx use multi
+docker buildx inspect --bootstrap multi
+```
+
+`network=host` puts the BuildKit container on the daemon's own network, so
+base-image pulls, registry mirrors and proxies that work on the host also work
+inside the builder instead of timing out behind its NAT bridge. Pass
+`--network bridge` for an isolated network or `--network=` to omit the driver
+option; `--no-use` / `--no-bootstrap` skip the last two steps. Both
+`--network` and `--platform` are `docker-container` options and are dropped for
+other drivers. Note that this `--network` configures the BuildKit container,
+while the `--network` of `ibx build` configures the network of `RUN`
+instructions.
 ibx prune --all --force                        # reclaim buildx cache disk
 ibx prune --max-used-space 10gb -f             # prune until cache usage <= 10GB (LRU eviction overage)
 ibx prune --min-free-space 15gb -f             # prune until >= 15GB disk is free

@@ -295,11 +295,13 @@ pub fn clean() -> Result<()> {
 
 pub fn builder(args: &BuilderArgs) -> Result<()> {
     if docker::builder_exists(&args.name) {
-        if !args.no_use {
+        if args.no_use {
+            logger::info(&format!("Builder '{}' already exists", args.name));
+        } else {
             docker::use_builder(&args.name)?;
+            logger::info(&format!("Switched to builder '{}'", args.name));
         }
-        logger::info(&format!("Switched to builder '{}'", args.name));
-        logger::tip("GC / cache-limit config only takes effect when a builder is created; use `ibx rebuild` to remove and recreate it with new limits");
+        logger::tip("GC / network / platform config only takes effect when a builder is created; use `ibx rebuild` to remove and recreate it with new settings");
         return Ok(());
     }
     create_builder_with_config(args)
@@ -350,13 +352,31 @@ fn create_builder_with_config(args: &BuilderArgs) -> Result<()> {
         }
     };
 
-    docker::create_builder(
-        &args.name,
-        &args.driver,
-        !args.no_use,
-        !args.no_bootstrap,
-        Some(&config_path),
-    )?;
+    // Advertise the configured platform list on the builder node; `ibx build`
+    // still builds the host's native platform, but the builder reports (and can
+    // serve) every platform the project targets.
+    let platforms = args
+        .platform
+        .clone()
+        .or_else(|| config::load_config().get_owned("IBX_IMAGE_PLATFORM"));
+    let network = Some(args.network.clone()).filter(|n| !n.trim().is_empty());
+
+    docker::create_builder(&docker::CreateBuilderOpts {
+        name: args.name.clone(),
+        driver: args.driver.clone(),
+        // buildx names the first node `<name>0`; pass it explicitly so the
+        // generated command and the node name stay predictable.
+        node: Some(
+            args.node
+                .clone()
+                .unwrap_or_else(|| format!("{}0", args.name)),
+        ),
+        network,
+        platforms,
+        config_path: Some(config_path),
+        use_builder: !args.no_use,
+        bootstrap: !args.no_bootstrap,
+    })?;
     logger::success(&format!(
         "Builder '{}' created (driver={}, cache cap={})",
         args.name, args.driver, args.cache_max
