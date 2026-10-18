@@ -10,6 +10,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Minimum glibc the *-linux-gnu artifacts are linked against. 2.17 is the
+  # manylinux2014 floor (RHEL/CentOS 7); without a pin the binary inherits the
+  # runner's glibc and dies on older distros with
+  # "version `GLIBC_2.xx' not found (required by ibx)".
+  # Keep in sync with LINUX_GLIBC in the Makefile.
+  LINUX_GLIBC: "2.17"
+  ZIG_VERSION: "0.17.0"
 
 jobs:
   release:
@@ -20,9 +27,12 @@ jobs:
       matrix:
         include:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, name: ibx-linux-x86_64 }
-          - { target: aarch64-apple-darwin,     os: macos-latest,  name: ibx-macos-aarch64 }
-          - { target: x86_64-apple-darwin,      os: macos-latest,  name: ibx-macos-x86_64 }
-          - { target: x86_64-pc-windows-msvc,   os: windows-latest, name: ibx-windows-x86_64.zip }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest, name: ibx-linux-aarch64 }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, name: ibx-linux-x86_64-musl }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, name: ibx-linux-aarch64-musl }
+          - { target: aarch64-apple-darwin, os: macos-latest, name: ibx-macos-aarch64 }
+          - { target: x86_64-apple-darwin, os: macos-latest, name: ibx-macos-x86_64 }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, name: ibx-windows-x86_64.zip }
     steps:
       - uses: actions/checkout@v4
 
@@ -34,8 +44,29 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Zig (cross linker for the Linux targets)
+        if: contains(matrix.target, 'linux')
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Install cargo-zigbuild
+        if: contains(matrix.target, 'linux')
+        run: cargo install cargo-zigbuild --locked
+
       - name: Build release
-        run: cargo build --release --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          case "${{ matrix.target }}" in
+            # Pin the glibc baseline; musl builds are static and need none.
+            *-linux-gnu)  cargo zigbuild --release --target "${{ matrix.target }}.${LINUX_GLIBC}" ;;
+            *-linux-musl) cargo zigbuild --release --target "${{ matrix.target }}" ;;
+            *)            cargo build --release --target "${{ matrix.target }}" ;;
+          esac
+
+      - name: Verify Linux compatibility
+        if: contains(matrix.target, 'linux')
+        run: tools/check-linux.sh "target/${{ matrix.target }}/release/ibx"
 
       - name: Package (unix)
         if: runner.os != 'Windows'

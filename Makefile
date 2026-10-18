@@ -21,13 +21,21 @@ endif
 CARGO := cargo
 ZBB   := zigbuild --release --target
 
+# glibc baseline for the Linux (glibc) artifacts. 2.17 is the manylinux2014
+# floor (RHEL/CentOS 7, 2014): linking against a newer baseline silently
+# produces binaries that die on older distros with
+# "version `GLIBC_2.xx' not found (required by ibx)".
+# Keep in sync with LINUX_GLIBC in .github/workflows/release.yml.
+LINUX_GLIBC ?= 2.17
+export LINUX_GLIBC
+
 # Rustup targets needed for every shortcut below.
 TARGETS := aarch64-apple-darwin x86_64-apple-darwin \
            x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
            x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
 .PHONY: help build targets zigbuild-install \
-        build-macos build-linux build-linux-musl build-all clean
+        build-macos build-linux build-linux-musl check-linux build-all clean
 
 help:
 	@echo "ibx build shortcuts:"
@@ -61,12 +69,21 @@ build-macos:
 	lipo -info dist/ibx
 
 build-linux:
-	$(CARGO) $(ZBB) x86_64-unknown-linux-gnu
-	$(CARGO) $(ZBB) aarch64-unknown-linux-gnu
+	$(CARGO) $(ZBB) x86_64-unknown-linux-gnu.$(LINUX_GLIBC)
+	$(CARGO) $(ZBB) aarch64-unknown-linux-gnu.$(LINUX_GLIBC)
+	tools/check-linux.sh \
+	  target/x86_64-unknown-linux-gnu/release/ibx \
+	  target/aarch64-unknown-linux-gnu/release/ibx
 
 build-linux-musl:
 	$(CARGO) $(ZBB) x86_64-unknown-linux-musl
 	$(CARGO) $(ZBB) aarch64-unknown-linux-musl
+	tools/check-linux.sh \
+	  target/x86_64-unknown-linux-musl/release/ibx \
+	  target/aarch64-unknown-linux-musl/release/ibx
+
+check-linux:
+	tools/check-linux.sh
 
 build-all: build-macos build-linux build-linux-musl
 	@echo "All cross-platform builds finished."

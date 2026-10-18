@@ -7,11 +7,15 @@
 #
 # Windows targets are intentionally omitted: ibx uses Unix-only libc calls
 # (geteuid, localtime_r), so it does not currently compile for Windows.
+#
+# The glibc aliases carry an explicit baseline (".2.17"): without it zig links
+# against a much newer glibc (currently 2.30) and the binary refuses to start
+# on older distros. Keep it in sync with LINUX_GLIBC in the Makefile.
 
 [alias]
 build-macos-arm64       = "zigbuild --release --target aarch64-apple-darwin"
 build-macos-x86_64      = "zigbuild --release --target x86_64-apple-darwin"
-build-linux-x86_64      = "zigbuild --release --target x86_64-unknown-linux-gnu"
-build-linux-arm64       = "zigbuild --release --target aarch64-unknown-linux-gnu"
+build-linux-x86_64      = "zigbuild --release --target x86_64-unknown-linux-gnu.2.17"
+build-linux-arm64       = "zigbuild --release --target aarch64-unknown-linux-gnu.2.17"
 build-linux-musl-x86_64 = "zigbuild --release --target x86_64-unknown-linux-musl"
 build-linux-musl-arm64  = "zigbuild --release --target aarch64-unknown-linux-musl"

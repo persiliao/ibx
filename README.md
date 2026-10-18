@@ -30,6 +30,23 @@ curl -L https://github.com/persiliao/ibx/releases/latest/download/ibx-linux-x86_
 chmod +x /usr/local/bin/ibx
 ```
 
+Every Linux platform ships twice: `ibx-linux-<arch>` needs **glibc 2.17+**
+(RHEL/CentOS 7, 2014, and anything newer), while `ibx-linux-<arch>-musl` is
+fully static and needs nothing at runtime. If an older host rejects the
+default build with
+
+```
+ibx: /lib64/libc.so.6: version `GLIBC_2.28' not found (required by ibx)
+```
+
+install the static artifact instead:
+
+```bash
+curl -L https://github.com/persiliao/ibx/releases/latest/download/ibx-linux-x86_64-musl.tar.gz \
+  | tar -xz -C /usr/local/bin ibx
+chmod +x /usr/local/bin/ibx
+```
+
 ### 2. From source with Cargo
 
 ```bash
@@ -117,21 +134,50 @@ make targets                 # rustup target add (all cross targets)
 ```bash
 make build              # host release build
 make build-macos        # universal macOS binary (arm64 + x86_64) -> dist/ibx
-make build-linux        # x86_64 + aarch64 Linux (glibc)
+make build-linux        # x86_64 + aarch64 Linux (glibc >= 2.17)
 make build-linux-musl   # x86_64 + aarch64 Linux (static musl — easy to ship)
+make check-linux        # verify the Linux binaries' libc compatibility
 make build-all          # everything above
 ```
 
 Or use the equivalent `cargo` aliases (e.g. `cargo build-macos-arm64`,
 `cargo build-linux-x86_64`, `cargo build-linux-musl-arm64`).
 
+### glibc baseline
+
+An unpinned `zigbuild` links the Linux binaries against a recent glibc, and
+they then die on older distros at startup:
+
+```
+ibx: /lib64/libc.so.6: version `GLIBC_2.28' not found (required by ibx)
+```
+
+`make build-linux` therefore pins the baseline to **2.17** by passing a
+versioned target to `cargo-zigbuild` (`x86_64-unknown-linux-gnu.2.17`) — the
+manylinux2014 floor, i.e. RHEL/CentOS 7 and newer. The floor is a variable, so
+raising it is explicit rather than accidental:
+
+```bash
+make build-linux LINUX_GLIBC=2.28   # drop RHEL 7 support on purpose
+```
+
+Both Linux targets finish with `tools/check-linux.sh`, and the release
+workflow runs the same check per artifact, so a regression fails the build
+instead of someone's terminal:
+
+```
+OK   target/x86_64-unknown-linux-gnu/release/ibx needs glibc >= 2.16 (baseline 2.17)
+OK   target/aarch64-unknown-linux-gnu/release/ibx needs glibc >= 2.17 (baseline 2.17)
+OK   target/x86_64-unknown-linux-musl/release/ibx is statically linked (no libc dependency)
+```
+
 ### Supported targets
 
 | Platform | Target triples | Notes |
 |---|---|---|
 | macOS (universal) | `aarch64-apple-darwin`, `x86_64-apple-darwin` | lipo-merged into `dist/ibx` |
-| Linux (glibc) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | |
-| Linux (static) | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | no libc dependency at runtime |
+| Linux (glibc) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | needs glibc >= 2.17 (`LINUX_GLIBC`) |
+| Linux (static) | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | no libc dependency at runtime; use it on hosts too old for glibc 2.17 |
 
 **Windows is not supported.** `ibx` uses Unix-only libc calls
 (`geteuid` in `config user`, `localtime_r` in the clock helper), so it does not
