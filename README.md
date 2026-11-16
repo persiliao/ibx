@@ -1,5 +1,7 @@
 # ibx
 
+📖 **Documentation**: [English](README.md) | [简体中文](README.zh-CN.md)
+
 > A fast, dependency-light **Docker buildx helper**
 
 `ibx` wraps `docker buildx` to make building, pushing, and exporting container
@@ -361,6 +363,20 @@ ibx test --name my-svc --max-used-space 10gb --min-free-space 15gb
 ```bash
 ibx run --name my-svc -- --env FOO=bar        # build, then `docker run --rm ... --env FOO=bar`
 ibx test --name my-svc --platform linux/amd64  # preview build/push/tar commands without building
+ibx prune --all --force                        # reclaim buildx cache disk
+ibx prune --max-used-space 10gb -f             # prune until cache usage <= 10GB (LRU eviction overage)
+ibx prune --min-free-space 15gb -f             # prune until >= 15GB disk is free
+ibx prune --reserved-space 5gb -f              # always keep >= 5GB reserved for the cache
+ibx prune --max-used-space 10gb --min-free-space 15gb -f  # hard cap 10GB AND >= 15GB free
+ibx prune --max-used-space 10gb -f --dry-run     # print the prune command without pruning
+ibx ls                                          # list builders
+ibx inspect                                     # inspect the `multi` builder
+ibx bake -f docker-bake.hcl default            # everything after is passed to `buildx bake`
+ibx promote app:staging docker.io/me/app:prod  # pull → retag → push
+ibx scan docker.io/me/app:prod                 # docker scout CVE scan
+ibx completions                                 # auto-detect shell and install completion
+ibx completions zsh --print                      # print the zsh completion script only
+```
 
 ### Builder management with cache limits (auto GC)
 
@@ -440,20 +456,6 @@ option; `--no-use` / `--no-bootstrap` skip the last two steps. Both
 other drivers. Note that this `--network` configures the BuildKit container,
 while the `--network` of `ibx build` configures the network of `RUN`
 instructions.
-ibx prune --all --force                        # reclaim buildx cache disk
-ibx prune --max-used-space 10gb -f             # prune until cache usage <= 10GB (LRU eviction overage)
-ibx prune --min-free-space 15gb -f             # prune until >= 15GB disk is free
-ibx prune --reserved-space 5gb -f              # always keep >= 5GB reserved for the cache
-ibx prune --max-used-space 10gb --min-free-space 15gb -f  # hard cap 10GB AND >= 15GB free
-ibx prune --max-used-space 10gb -f --dry-run     # print the prune command without pruning
-ibx ls                                          # list builders
-ibx inspect                                     # inspect the `multi` builder
-ibx bake -f docker-bake.hcl default            # everything after is passed to `buildx bake`
-ibx promote app:staging docker.io/me/app:prod  # pull → retag → push
-ibx scan docker.io/me/app:prod                 # docker scout CVE scan
-ibx completions                                 # auto-detect shell and install completion
-ibx completions zsh --print                      # print the zsh completion script only
-```
 
 ### Compose
 
@@ -632,8 +634,8 @@ cache directory after a successful build, exactly like the original helper.
 ```bash
 cargo build                 # debug build
 cargo clippy --all-targets  # lints
-cargo fmt --check           # formatting
-cargo test                  # (unit tests, when added)
+cargo fmt --all --check     # formatting
+cargo test                  # unit tests (branch→tag resolution)
 cargo run -- --help         # try it
 ```
 
@@ -643,9 +645,11 @@ The code is organized for readability:
 src/
   main.rs      entry point + dispatch, pre-flight doctor for build ops
   cli.rs       clap command definitions (subcommands + aliases)
+  clock.rs     dependency-free local date/time via libc (YYYYMMDD default tag)
   config.rs    .ibx discovery + load (IBX_CONFIG override), in-memory config map
   logger.rs    colored level logging (DEBUG/INFO/WARN/ERROR/SUCCESS/TIP)
   docker.rs    thin wrapper over `docker buildx` + `docker` helpers
+  compose.rs   docker-compose.yml generation + `docker compose` passthrough
   commands.rs  command implementations
 ```
 
