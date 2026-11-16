@@ -473,14 +473,12 @@ pub fn build_buildx_cmd(
 
     let app_name = match &opts.name {
         Some(n) => n.clone(),
-        None => cfg
-            .get_owned("IBX_IMAGE_NAME")
-            .ok_or_else(|| {
-                anyhow!(
-                    "required config 'IBX_IMAGE_NAME' is not set \
+        None => cfg.get_owned("IBX_IMAGE_NAME").ok_or_else(|| {
+            anyhow!(
+                "required config 'IBX_IMAGE_NAME' is not set \
                      (add it to your config file or pass --name)"
-                )
-            })?,
+            )
+        })?,
     };
 
     let env_platform = cfg.get_owned("IBX_IMAGE_PLATFORM");
@@ -625,9 +623,7 @@ pub fn build_buildx_cmd(
 
     if matches!(mode, BuildMode::Push | BuildMode::Tar) {
         let plat = platform.ok_or_else(|| {
-            anyhow!(
-                "a target platform is required (use --platform or set IBX_IMAGE_PLATFORM)"
-            )
+            anyhow!("a target platform is required (use --platform or set IBX_IMAGE_PLATFORM)")
         })?;
         cmd.arg("--platform").arg(&plat);
     } else if let Some(plat) = &platform {

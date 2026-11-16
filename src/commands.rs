@@ -4,8 +4,8 @@
 //! the original shell helper.
 
 use crate::cli::{
-    BakeArgs, BuildArgs, BuilderArgs, Cli, CompletionsArgs, ConfigCmd, ConfigSubcommand, DaemonArgs,
-    InitArgs, PromoteArgs, PruneArgs, RunArgs, ScanArgs, TarArgs, TestArgs,
+    BakeArgs, BuildArgs, BuilderArgs, Cli, CompletionsArgs, ConfigCmd, ConfigSubcommand,
+    DaemonArgs, InitArgs, PromoteArgs, PruneArgs, RunArgs, ScanArgs, TarArgs, TestArgs,
 };
 use crate::config;
 use crate::docker;
@@ -98,10 +98,7 @@ pub fn doctor(image_name: Option<&str>, image_tag: Option<&str>) -> Result<()> {
 
     let cfg = config::load_config();
     match &cfg.path {
-        Some(path) => logger::success(&format!(
-            "Config file found: {}",
-            display_config_path(path)
-        )),
+        Some(path) => logger::success(&format!("Config file found: {}", display_config_path(path))),
         None => {
             logger::warn("Config file not found");
             logger::warning("Run 'ibx init' to create one");
@@ -570,7 +567,9 @@ fn daemon_target() -> Result<DaemonTarget> {
             let appdata = std::env::var("APPDATA")
                 .map(PathBuf::from)
                 .context("APPDATA is not set; cannot locate Docker Desktop settings")?;
-            Ok(DaemonTarget::DesktopSettings(appdata.join("Docker/settings.json")))
+            Ok(DaemonTarget::DesktopSettings(
+                appdata.join("Docker/settings.json"),
+            ))
         }
         other => bail!("`ibx config daemon` is not supported on {other}"),
     }
@@ -641,8 +640,10 @@ pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
                 );
             }
             let settings = read_json_value(path)?;
-            let was_string =
-                matches!(settings.get("dockerDaemonConfig"), Some(serde_json::Value::String(_)));
+            let was_string = matches!(
+                settings.get("dockerDaemonConfig"),
+                Some(serde_json::Value::String(_))
+            );
             cfg = match settings.get("dockerDaemonConfig") {
                 Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
                     serde_json::from_str(s).with_context(|| {
@@ -692,8 +693,8 @@ pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
         cfg["exec-opts"] = serde_json::json!([format!("native.cgroupdriver={}", v)]);
     }
 
-    let pretty = serde_json::to_string_pretty(&cfg)
-        .context("failed to serialize daemon configuration")?;
+    let pretty =
+        serde_json::to_string_pretty(&cfg).context("failed to serialize daemon configuration")?;
 
     // Write back to the platform-correct location.
     match &target {
@@ -720,7 +721,10 @@ pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
                 .context("failed to serialize Docker Desktop settings")?;
             std::fs::write(path, out)
                 .with_context(|| format!("failed to write {}", path.display()))?;
-            logger::success(&format!("Updated Docker Desktop config at {}", path.display()));
+            logger::success(&format!(
+                "Updated Docker Desktop config at {}",
+                path.display()
+            ));
             logger::tip("Restart Docker Desktop to apply the new daemon configuration");
         }
     }

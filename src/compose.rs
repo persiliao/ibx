@@ -65,12 +65,16 @@ fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
             if tags.iter().any(|t| t == "latest") {
                 "latest".to_string()
             } else {
-                tags.into_iter().next().unwrap_or_else(|| "latest".to_string())
+                tags.into_iter()
+                    .next()
+                    .unwrap_or_else(|| "latest".to_string())
             }
         }
     };
 
-    let reg_host = registry.as_deref().map(|r| r.trim_end_matches('/').to_string());
+    let reg_host = registry
+        .as_deref()
+        .map(|r| r.trim_end_matches('/').to_string());
     let has_registry = reg_host.is_some();
 
     let mut base = if has_registry {
@@ -273,13 +277,7 @@ fn write_compose(args: &ComposeArgs) -> Result<()> {
     let memory = resolve_scalar(args.memory.clone(), "IBX_COMPOSE_MEMORY", "512m");
 
     let content = render_compose(
-        &name,
-        &image_ref,
-        &ports,
-        &volumes,
-        &env_file,
-        &cpu,
-        &memory,
+        &name, &image_ref, &ports, &volumes, &env_file, &cpu, &memory,
     );
     std::fs::write(&args.file, &content)
         .with_context(|| format!("failed to write {}", args.file.display()))?;
@@ -339,7 +337,11 @@ fn run_compose(file: &Path, extra: &[&str]) -> Result<()> {
         .status()
         .with_context(|| format!("failed to spawn `docker compose {}`", extra.join(" ")))?;
     if !status.success() {
-        bail!("docker compose {} failed (exit status: {})", extra.join(" "), status);
+        bail!(
+            "docker compose {} failed (exit status: {})",
+            extra.join(" "),
+            status
+        );
     }
     Ok(())
 }
