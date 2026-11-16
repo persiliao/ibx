@@ -3,8 +3,8 @@
 > A fast, dependency-light **Docker buildx helper**
 
 `ibx` wraps `docker buildx` to make building, pushing, and exporting container
-images pleasant: sane defaults, local layer caching, a friendly `doctor` check,
-and first-class shell completion.
+images pleasant: sane defaults, local layer caching, git-aware image tags, a
+friendly `doctor` check, and first-class shell completion.
 
 ```
 $ ibx init --name my-svc
@@ -248,6 +248,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `build`  | `load`, `l` | Build the image locally and load it into the Docker daemon |
 | `push`   | `p` | Build **and** push to a registry (multi-platform) |
 | `tar`    | `t` | Build and export the image to a `.tar` file |
+| `test`   | `preview` | Preview every build output (build / push / tar) and `prune` as a dry run, without touching Docker |
 | `run`    | — | Build locally then `docker run` it for a quick smoke test |
 | `pull`   | — | `docker pull` every locally known image |
 | `clean`  | — | Remove dangling images |
@@ -278,11 +279,16 @@ These apply to `build`, `push`, `tar`, and `run`.
 |---|---|
 | `--name <NAME>` | Override the image name (otherwise `IBX_IMAGE_NAME` from your `.ibx` config) |
 | `--registry <URL>` | Registry host, e.g. `docker.io` (org/namespace is a separate `--org`). **Repeatable and/or comma-separated** (e.g. `--registry a.io,b.io` or `--registry a.io --registry b.io`): the same tags are pushed to every registry listed. Overrides `IBX_REGISTRY`. |
-| `--tag <TAG>` | Image tag; **repeatable** and **highest priority** — always beats `IBX_IMAGE_TAG` (default: today's date `YYYYMMDD`) |
+| `--tag <TAG>` | Image tag; **repeatable** and **highest priority** — always beats `IBX_IMAGE_TAG_BRANCH` and `IBX_IMAGE_TAG` (default: today's date `YYYYMMDD`) |
 | `--latest` | Also tag the image as `:latest` |
 | `--tag-sha` | Also tag with the short git commit SHA |
 | `--tag-branch` | Also tag with `<branch>-<git-sha>` (only when git-managed; slashes → `-`) |
 | `--git` | Also tag with `git describe --tags --always` |
+
+Tags resolve as `--tag` → `IBX_IMAGE_TAG_BRANCH` (per-branch, see
+[Per-branch image tags](#per-branch-image-tags)) → `IBX_IMAGE_TAG` → today's
+date; the `--latest` / `--tag-sha` / `--tag-branch` / `--git` flags each add an
+extra tag on top of the result rather than replacing it.
 
 **Build inputs**
 
@@ -477,9 +483,12 @@ ibx compose down
 **Image reference resolution.** The compose `image:` is `[registry/]name:tag`:
 the registry is the **first** entry of `IBX_REGISTRY` (or `--registry`), and the
 tag is `--tag` if given, otherwise `latest` when it appears in `IBX_IMAGE_TAG`
-(the common rolling-update case), otherwise the first `IBX_IMAGE_TAG` value. For
-a service that tracks the newest build, tag your image with `:latest`
-(`ibx push --latest`) and the generated compose will reference `:latest`.
+(the common rolling-update case), otherwise the first `IBX_IMAGE_TAG` value.
+`IBX_IMAGE_TAG_BRANCH` is deliberately **not** consulted here: a compose file is
+a checked-in artifact, so its `image:` must not change with whichever branch
+happens to be checked out. For a service that tracks the newest build, tag your
+image with `:latest` (`ibx push --latest`) and the generated compose will
+reference `:latest`.
 
 **Best practices applied automatically:** `restart: unless-stopped`, `init: true`,
 `no-new-privileges` security opt, bounded `json-file` logging (`max-size: 10m`,
@@ -513,7 +522,9 @@ Compose-specific config keys (all optional):
 
 The file name can be overridden with the `IBX_CONFIG` environment variable
 (a bare name is searched in the three locations above; a value containing a
-path separator is used directly).
+path separator is used directly). `ibx init --name <NAME>` writes the file into
+the current directory; `--dir <DIR>` targets another one. It never overwrites an
+existing config without asking first.
 
 Build parameters are read **only** from this config file — never from the
 process environment — and any matching CLI flag always takes precedence.
@@ -528,7 +539,6 @@ Variables understood:
 | `IBX_IMAGE_TAG` | no | today's date | Overridden by `--tag`; accepts comma-separated tags (e.g. `1,2,3`) |
 | `IBX_IMAGE_TAG_BRANCH` | no | — | Tags by git branch: comma-separated `<pattern>=<tag>` entries with `*` globs, most specific match first, `*` as catch-all; replaces `IBX_IMAGE_TAG` on a match, still overridden by `--tag` (see [Per-branch image tags](#per-branch-image-tags)) |
 | `IBX_IMAGE_PLATFORM` | push/tar | — | e.g. `linux/amd64`; **ignored by `ibx build`** (which targets the host's native arch unless `--platform` is given) |
-| `IBX_DOCKER_TAR` | no | `app.tar` | Default tar name for `ibx tar` |
 
 ### Per-branch image tags
 

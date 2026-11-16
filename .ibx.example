@@ -22,9 +22,6 @@ IBX_IMAGE_PLATFORM=linux/amd64,linux/arm64
 # implicit build args — pass them explicitly, e.g.:
 # --build-arg IBX_PATH=.
 
-# Default output tar name for `ibx tar`
-# IBX_DOCKER_TAR=app.tar
-
 # ---- Compose (ibx compose init / up) ----
 # These are OPTIONAL and only used when generating a docker-compose.yml.
 # Publish ports (comma-separated host:container), e.g.:
