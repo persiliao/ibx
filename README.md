@@ -179,12 +179,13 @@ OK   target/x86_64-unknown-linux-musl/release/ibx is statically linked (no libc 
 | Linux (glibc) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | needs glibc >= 2.17 (`LINUX_GLIBC`) |
 | Linux (static) | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | no libc dependency at runtime; use it on hosts too old for glibc 2.17 |
 
-**Windows is not supported.** `ibx` uses Unix-only libc calls
-(`geteuid` in `config user`, `localtime_r` in the clock helper), so it does not
-currently compile for `windows-gnu`/`windows-msvc`. The CI release workflow
-still produces a `windows-x86_64` artifact because it builds natively on a
-Windows runner where those calls are behind platform guards — a future
-port would need the same `cfg(unix)` gating applied locally.
+**Windows is not supported** and the release workflow publishes no Windows
+artifact. `ibx` uses Unix-only libc calls (`geteuid` in `config user`,
+`localtime_r` in the clock helper), so it does not compile for
+`windows-gnu`/`windows-msvc`: the calls are **not** behind platform guards, so
+a native Windows build fails rather than degrades. Supporting it would mean
+gating those calls and replacing `localtime_r` with the Windows
+`localtime_s` (note the reversed argument order).
 
 ---
 
@@ -259,7 +260,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `scan`   | — | Scan an image for vulnerabilities (`docker scout`) |
 | `init`   | — | Write a `.ibx` configuration file |
 | `doctor` | — | Check Docker / buildx / config health |
-| `config` | `user` / `daemon` / `all` | Host configuration helpers: `ibx config user` (Linux only) adds the current user to the `docker` group; `ibx config daemon` edits common daemon params (`--registry-mirror`, `--insecure-registry`, `--data-root`, `--log-driver`, `--log-max-size`, `--log-max-file`, `--dns`, `--storage-driver`, `--cgroup-driver`) on **all platforms** — Linux uses `/etc/docker/daemon.json`, macOS/Windows edit Docker Desktop `settings.json`; `ibx config` (no sub) runs both |
+| `config` | `user` / `daemon` / `all` | Host configuration helpers: `ibx config user` (Linux only) adds the current user to the `docker` group; `ibx config daemon` edits common daemon params (`--registry-mirror`, `--insecure-registry`, `--data-root`, `--log-driver`, `--log-max-size`, `--log-max-file`, `--dns`, `--storage-driver`, `--cgroup-driver`) on **Linux and macOS** — Linux uses `/etc/docker/daemon.json`, macOS edits Docker Desktop `settings.json`; `ibx config` (no sub) runs both |
 | `completions` | — | Install a shell completion script (auto-detects `$SHELL`; `--print` to stdout) |
 | `compose` | `c` | Generate a best-practice `docker-compose.yml` from `.ibx` and one-click update/recreate the service (`init` / `up` / `down`; `up` is the default) |
 | `help`   | — | Show help (also `--help`) |

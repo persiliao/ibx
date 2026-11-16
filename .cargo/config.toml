@@ -6,7 +6,7 @@
 #   cargo install cargo-zigbuild && (brew install zig || apt install zig)
 #
 # Windows targets are intentionally omitted: ibx uses Unix-only libc calls
-# (geteuid, localtime_r), so it does not currently compile for Windows.
+# (geteuid, localtime_r), so it does not compile for Windows.
 #
 # The glibc aliases carry an explicit baseline (".2.17"): without it zig links
 # against a much newer glibc (currently 2.30) and the binary refuses to start

@@ -32,7 +32,6 @@ jobs:
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, name: ibx-linux-aarch64-musl }
           - { target: aarch64-apple-darwin, os: macos-latest, name: ibx-macos-aarch64 }
           - { target: x86_64-apple-darwin, os: macos-latest, name: ibx-macos-x86_64 }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest, name: ibx-windows-x86_64.zip }
     steps:
       - uses: actions/checkout@v4
 
@@ -68,18 +67,10 @@ jobs:
         if: contains(matrix.target, 'linux')
         run: tools/check-linux.sh "target/${{ matrix.target }}/release/ibx"
 
-      - name: Package (unix)
-        if: runner.os != 'Windows'
+      - name: Package
         run: tar -czf ${{ matrix.name }}.tar.gz -C target/${{ matrix.target }}/release ibx
-
-      - name: Package (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Compress-Archive -Path target/${{ matrix.target }}/release/ibx.exe -DestinationPath ${{ matrix.name }}
 
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            ${{ matrix.name }}.tar.gz
-            ${{ matrix.name }}
+          files: ${{ matrix.name }}.tar.gz

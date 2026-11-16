@@ -550,11 +550,10 @@ enum DaemonTarget {
 
 /// Resolve the daemon configuration target for the current OS, or error on
 /// unsupported platforms. `config user` stays Linux-only; `config daemon`
-/// supports every common desktop/server OS.
+/// covers the two platforms ibx ships for (Linux and macOS).
 fn daemon_target() -> Result<DaemonTarget> {
     let home = std::env::var("HOME")
         .map(PathBuf::from)
-        .or_else(|_| std::env::var("USERPROFILE").map(PathBuf::from))
         .context("could not determine the user home directory")?;
     match std::env::consts::OS {
         "linux" => Ok(DaemonTarget::DirectFile(PathBuf::from(
@@ -563,14 +562,6 @@ fn daemon_target() -> Result<DaemonTarget> {
         "macos" => Ok(DaemonTarget::DesktopSettings(
             home.join("Library/Containers/com.docker.docker/Data/settings.json"),
         )),
-        "windows" => {
-            let appdata = std::env::var("APPDATA")
-                .map(PathBuf::from)
-                .context("APPDATA is not set; cannot locate Docker Desktop settings")?;
-            Ok(DaemonTarget::DesktopSettings(
-                appdata.join("Docker/settings.json"),
-            ))
-        }
         other => bail!("`ibx config daemon` is not supported on {other}"),
     }
 }
@@ -585,12 +576,12 @@ fn read_json_value(path: &Path) -> Result<serde_json::Value> {
     serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", path.display()))
 }
 
-/// Edit common parameters in the Docker daemon configuration. Works on Linux,
-/// macOS, and Windows; the config location is auto-detected per platform:
-/// native Linux Docker uses `/etc/docker/daemon.json` (root required), while
-/// macOS / Windows Docker Desktop stores it inside `settings.json` under the
-/// `dockerDaemonConfig` key. Only the requested keys are set; everything else
-/// in the existing config is preserved.
+/// Edit common parameters in the Docker daemon configuration. Works on Linux
+/// and macOS; the config location is auto-detected per platform: native Linux
+/// Docker uses `/etc/docker/daemon.json` (root required), while macOS Docker
+/// Desktop stores it inside `settings.json` under the `dockerDaemonConfig`
+/// key. Only the requested keys are set; everything else in the existing config
+/// is preserved.
 pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
     // Nothing requested: don't touch the config.
     if args.registry_mirror.is_empty()
