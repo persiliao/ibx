@@ -744,7 +744,7 @@ pub fn completions(args: &CompletionsArgs) -> Result<()> {
     // slot), then drop `completions`.
     let subcommands: Vec<ClapCommand> = full
         .get_subcommands_mut()
-        .map(|s| std::mem::take(s))
+        .map(std::mem::take)
         .filter(|s| s.get_name() != "completions")
         .collect();
     // Carry the root-level (global) args forward so flag completion still works.
