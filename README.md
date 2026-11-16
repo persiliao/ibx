@@ -525,8 +525,29 @@ Variables understood:
 | `IBX_REGISTRY` | no | — | Registry host (e.g. `docker.io`, `ghcr.io`); **comma-separated** to push to multiple registries (e.g. `docker.io,ghcr.io`). Combined with `IBX_ORG` as `[registry/][org/]name`; overridden by `--registry` |
 | `IBX_ORG` | no | — | Organization / namespace under the registry (e.g. `myuser`); joined as `[registry/][org/]name`; overridden by `--org` |
 | `IBX_IMAGE_TAG` | no | today's date | Overridden by `--tag`; accepts comma-separated tags (e.g. `1,2,3`) |
+| `IBX_IMAGE_TAG_BRANCH` | no | — | Tags by git branch: comma-separated `<branch>=<tag>` entries, `*` as fallback; replaces `IBX_IMAGE_TAG` on a match, still overridden by `--tag` (see [Per-branch image tags](#per-branch-image-tags)) |
 | `IBX_IMAGE_PLATFORM` | push/tar | — | e.g. `linux/amd64`; **ignored by `ibx build`** (which targets the host's native arch unless `--platform` is given) |
 | `IBX_DOCKER_TAR` | no | `app.tar` | Default tar name for `ibx tar` |
+
+### Per-branch image tags
+
+`IBX_IMAGE_TAG_BRANCH` derives the tag from the current git branch so a single
+config serves every branch. The value is a comma-separated list of
+`<branch>=<tag>` entries; the current branch is matched exactly and `*` is the
+fallback for every other branch:
+
+```dotenv
+IBX_IMAGE_TAG=latest
+IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,*=snapshot
+```
+
+Tags resolve in this order: `--tag`, the branch mapping, `IBX_IMAGE_TAG`,
+today's date (`YYYYMMDD`). A branch with no entry — and a build outside a git
+repository — keeps using `IBX_IMAGE_TAG`. `ibx doctor` prints the tag the current
+branch resolves to.
+
+`--latest`, `--tag-sha`, `--tag-branch` and `--git` still add their extra tags on
+top of whatever the mapping produced.
 
 > `ibx` forwards **only** the parameters you pass on the CLI (or via the `.ibx`
 > config → explicit `--build-arg`). It does **not** inject implicit build-args

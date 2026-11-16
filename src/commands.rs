@@ -161,8 +161,12 @@ pub fn doctor(image_name: Option<&str>, image_tag: Option<&str>) -> Result<()> {
             .map(str::to_string)
             .or_else(|| cfg.get_owned("IBX_IMAGE_NAME"))
             .unwrap_or_default();
+        // Same resolution order as a build: --tag, then the
+        // IBX_IMAGE_TAG_BRANCH mapping for the current branch, then the flat
+        // IBX_IMAGE_TAG value.
         let tag = image_tag
             .map(str::to_string)
+            .or_else(|| docker::branch_tags().map(|tags| tags.join(",")))
             .or_else(|| cfg.get_owned("IBX_IMAGE_TAG"))
             .unwrap_or_else(|| "<auto>".to_string());
         logger::info(&format!("Target image: {}:{}", name, tag));

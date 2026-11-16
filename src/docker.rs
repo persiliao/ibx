@@ -347,6 +347,54 @@ fn native_platform() -> String {
     format!("linux/{}", arch)
 }
 
+/// Config key that maps git branches to image tags, e.g.
+/// `IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,*=snapshot`.
+const BRANCH_TAG_KEY: &str = "IBX_IMAGE_TAG_BRANCH";
+
+/// Pick the tags `spec` assigns to `branch`.
+///
+/// `spec` is a comma-separated list of `<branch>=<tag>` entries: one tag per
+/// entry, no nesting (a bare entry without `=` is ignored). An exact branch
+/// name wins over the `*` wildcard, which is the fallback for every other
+/// branch; a branch with neither contributes no tags. Branch names are matched
+/// with `/` normalized to `-` so `feature/x=dev` also matches the sanitized
+/// form `git_branch()` reports.
+fn tags_for_branch(branch: &str, spec: &str) -> Vec<String> {
+    let mut exact: Vec<String> = Vec::new();
+    let mut wildcard: Vec<String> = Vec::new();
+    for entry in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((name, tag)) = entry.split_once('=') else {
+            continue;
+        };
+        let (name, tag) = (name.trim(), tag.trim());
+        if tag.is_empty() {
+            continue;
+        }
+        if name == branch || name.replace('/', "-") == branch {
+            exact.push(tag.to_string());
+        } else if name == "*" {
+            wildcard.push(tag.to_string());
+        }
+    }
+    if exact.is_empty() {
+        wildcard
+    } else {
+        exact
+    }
+}
+
+/// The tags `IBX_IMAGE_TAG_BRANCH` assigns to the current git branch.
+///
+/// `None` means "no per-branch configuration applies": the key is unset, the
+/// working tree is not git-managed, or the branch matches no entry. Callers
+/// then fall back to `IBX_IMAGE_TAG`.
+pub fn branch_tags() -> Option<Vec<String>> {
+    let spec = config::load_config().get_owned(BRANCH_TAG_KEY)?;
+    let branch = git_branch()?;
+    let tags = tags_for_branch(&branch, &spec);
+    (!tags.is_empty()).then_some(tags)
+}
+
 fn resolve_tags(opts: &BuildOpts) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     let mut push = |t: String| {
@@ -356,11 +404,16 @@ fn resolve_tags(opts: &BuildOpts) -> Vec<String> {
     };
 
     if opts.tag.is_empty() {
-        // No explicit --tag: fall back to IBX_IMAGE_TAG (comma-separated),
-        // then today's date.
-        let base = config::load_config()
-            .get_owned("IBX_IMAGE_TAG")
-            .unwrap_or_else(crate::clock::local_date_ymd);
+        // No explicit --tag: the per-branch mapping wins over the flat
+        // IBX_IMAGE_TAG value — that is the point of configuring tags by
+        // branch, `develop` must not inherit the `latest` set for `main` —
+        // which in turn beats today's date.
+        let base = match branch_tags() {
+            Some(matched) => matched.join(","),
+            None => config::load_config()
+                .get_owned("IBX_IMAGE_TAG")
+                .unwrap_or_else(crate::clock::local_date_ymd),
+        };
         for part in base.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             push(part.to_string());
         }
@@ -885,4 +938,42 @@ pub fn scan(image: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tags_for_branch;
+
+    #[test]
+    fn exact_branch_beats_wildcard() {
+        let spec = "main=latest,develop=dev,*=snapshot";
+        assert_eq!(tags_for_branch("main", spec), vec!["latest".to_string()]);
+        assert_eq!(tags_for_branch("develop", spec), vec!["dev".to_string()]);
+    }
+
+    #[test]
+    fn wildcard_is_the_fallback() {
+        let spec = "main=latest,*=snapshot";
+        assert_eq!(
+            tags_for_branch("feature-x", spec),
+            vec!["snapshot".to_string()]
+        );
+    }
+
+    #[test]
+    fn unmatched_branch_has_no_tags() {
+        assert!(tags_for_branch("topic", "main=latest").is_empty());
+        // Malformed entries (no `=`, empty tag) are ignored.
+        assert!(tags_for_branch("topic", "main,main=").is_empty());
+    }
+
+    #[test]
+    fn slashes_are_normalized_when_matching() {
+        // `git_branch()` sanitizes refs, so both spellings must match.
+        let spec = "hotfix/urgent=staging";
+        assert_eq!(
+            tags_for_branch("hotfix-urgent", spec),
+            vec!["staging".to_string()]
+        );
+    }
 }

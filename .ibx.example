@@ -10,6 +10,11 @@ IBX_IMAGE_NAME=my-app
 # IBX_IMAGE_TAG=$(date +%Y%m%d)
 # Comma-separated tags build multiple images at once, e.g.:
 # IBX_IMAGE_TAG=1,2,3
+# Per-branch tags: comma-separated <branch>=<tag> entries. When the current
+# branch matches exactly, its tag replaces IBX_IMAGE_TAG (`--tag` still
+# wins); `*` is the fallback for every other branch. Unmatched branches and
+# commits outside a git repo keep using IBX_IMAGE_TAG.
+# IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,*=snapshot
 IBX_IMAGE_PLATFORM=linux/amd64,linux/arm64
 
 # Any build arg is forwarded verbatim with `--build-arg`. ibx does NOT inject
