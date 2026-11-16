@@ -476,9 +476,10 @@ pub struct CompletionsArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct InitArgs {
-    /// Application / image name
-    #[arg(long, default_value = "app")]
-    pub name: String,
+    /// Application / image name (default: the git repository directory name,
+    /// sanitized, else `app`)
+    #[arg(long)]
+    pub name: Option<String>,
 
     /// Target directory for the generated .ibx file
     #[arg(long)]

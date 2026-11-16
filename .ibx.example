@@ -1,29 +1,45 @@
 # Docker buildx configuration (example)
-# Copy to .ibx and adjust. Run `ibx doctor` to validate.
+# Copy to .ibx and adjust — `ibx init` generates the same layout with your
+# project's name filled in. Run `ibx doctor` to validate.
+# Image reference = [IBX_REGISTRY/][IBX_ORG/]IBX_IMAGE_NAME:IBX_IMAGE_TAG
+
+# --- image ---------------------------------------------------------------
+# Image / repository name (required).
 IBX_IMAGE_NAME=my-app
-# Registry host for push/tag; CLI --registry overrides this, e.g.:
+
+# --- registry ------------------------------------------------------------
+# Registry host, e.g. docker.io or ghcr.io. CLI --registry overrides this.
+# Comma-separated values push to several registries at once.
 # IBX_REGISTRY=docker.io
-# Comma-separated values push to multiple registries at once, e.g.:
 # IBX_REGISTRY=docker.io,ghcr.io
-# Organization / namespace under the registry; CLI --org overrides this, e.g.:
+# Organization / namespace under the registry, e.g. myuser or myteam.
+# CLI --org overrides this; only meaningful when a registry is set.
 # IBX_ORG=myuser
-# IBX_IMAGE_TAG=$(date +%Y%m%d)
-# Comma-separated tags build multiple images at once, e.g.:
+
+# --- tags ----------------------------------------------------------------
+# Default tag(s). CLI --tag overrides this; comma-separated values build several
+# tags at once (e.g. 1,2,3).
+IBX_IMAGE_TAG=latest
 # IBX_IMAGE_TAG=1,2,3
-# Per-branch tags: comma-separated <pattern>=<tag> entries matched against the
-# current branch, `*` matching any run of characters (git-flow style). The most
-# specific match wins: exact name > longer glob > shorter glob > `*` catch-all.
-# A match replaces IBX_IMAGE_TAG (`--tag` still wins); unmatched branches and
-# builds outside a git repo keep using IBX_IMAGE_TAG.
+# Values are literal: ibx runs no shell, so `$(date +%Y%m%d)` would become that
+# exact tag string. Omit the key entirely to tag with today's date (YYYYMMDD).
+#
+# Tags by git branch, git-flow style: comma-separated <pattern>=<tag> entries
+# matched against the current branch, `*` matching any run of characters. The
+# most specific match wins and replaces IBX_IMAGE_TAG; `--tag` still wins.
 # IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,release/*=rc,feature/*=preview,*=snapshot
+
+# --- platforms -----------------------------------------------------------
+# Target platform(s) for `ibx push` / `ibx tar`, comma-separated. Ignored by
+# `ibx build`, which uses the host's native architecture unless --platform is set.
 IBX_IMAGE_PLATFORM=linux/amd64,linux/arm64
 
+# --- build args ----------------------------------------------------------
 # Any build arg is forwarded verbatim with `--build-arg`. ibx does NOT inject
 # implicit build args — pass them explicitly, e.g.:
 # --build-arg IBX_PATH=.
 
-# ---- Compose (ibx compose init / up) ----
-# These are OPTIONAL and only used when generating a docker-compose.yml.
+# --- compose (only read by `ibx compose init`) ---------------------------
 # Publish ports (comma-separated host:container), e.g.:
 # IBX_COMPOSE_PORTS=8080:80,9090:90
 # Mount volumes (comma-separated), e.g.:
@@ -36,4 +52,5 @@ IBX_IMAGE_PLATFORM=linux/amd64,linux/arm64
 # IBX_COMPOSE_MEMORY=512m
 # The compose image tag defaults to `latest` if present in IBX_IMAGE_TAG,
 # otherwise the first IBX_IMAGE_TAG value (override per-run with --tag).
-
+# IBX_IMAGE_TAG_BRANCH is not consulted: a compose file is checked in, so its
+# image reference must not move with the current branch.

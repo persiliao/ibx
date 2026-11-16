@@ -95,6 +95,36 @@ pub fn git_branch_name() -> Option<String> {
     git_capture_raw(&["rev-parse", "--abbrev-ref", "HEAD"])
 }
 
+/// Repository name of the current checkout (its top-level directory), already
+/// sanitized into a valid image/repository name, or `None` outside a git repo.
+/// Used by `ibx init` to propose a sensible `IBX_IMAGE_NAME`.
+pub fn git_repo_name() -> Option<String> {
+    let root = git_capture_raw(&["rev-parse", "--show-toplevel"])?;
+    let dir = std::path::Path::new(&root)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())?;
+    sanitize_image_name(&dir)
+}
+
+/// Normalize an arbitrary string (a repo directory name, usually) into a
+/// repository name Docker accepts: lowercase, and anything outside
+/// `a-z 0-9 . _ -` folded into `-`. `None` when nothing usable remains.
+pub fn sanitize_image_name(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in raw.trim().chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '.' {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out
+        .trim_matches(|c| c == '-' || c == '.' || c == '_')
+        .to_string();
+    (!out.is_empty()).then_some(out)
+}
+
 /// Return `git describe --tags --always`, or `None`.
 pub fn git_describe() -> Option<String> {
     git_capture(&["describe", "--tags", "--always"])
@@ -1043,6 +1073,21 @@ mod tests {
         assert!(tags_for_branch("topic", "main=latest").is_empty());
         // Malformed entries (no `=`, empty tag) are ignored.
         assert!(tags_for_branch("topic", "main,main=").is_empty());
+    }
+
+    #[test]
+    fn image_name_sanitizing() {
+        assert_eq!(
+            super::sanitize_image_name("My_Service").as_deref(),
+            Some("my-service")
+        );
+        assert_eq!(super::sanitize_image_name("ibx").as_deref(), Some("ibx"));
+        assert_eq!(
+            super::sanitize_image_name("a  b//c").as_deref(),
+            Some("a-b-c")
+        );
+        assert_eq!(super::sanitize_image_name("  ").as_deref(), None);
+        assert_eq!(super::sanitize_image_name("...").as_deref(), None);
     }
 
     #[test]
