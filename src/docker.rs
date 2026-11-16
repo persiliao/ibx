@@ -88,12 +88,25 @@ pub fn git_branch() -> Option<String> {
     git_capture(&["rev-parse", "--abbrev-ref", "HEAD"])
 }
 
+/// Current branch exactly as git reports it (`feature/login`, not the
+/// docker-safe `feature-login` [`git_branch`] returns). Patterns in
+/// `IBX_IMAGE_TAG_BRANCH` are written the git way, so they match this.
+pub fn git_branch_name() -> Option<String> {
+    git_capture_raw(&["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
 /// Return `git describe --tags --always`, or `None`.
 pub fn git_describe() -> Option<String> {
     git_capture(&["describe", "--tags", "--always"])
 }
 
 fn git_capture(args: &[&str]) -> Option<String> {
+    git_capture_raw(args).map(|s| s.replace('/', "-"))
+}
+
+/// Run git and return trimmed stdout unchanged (unlike [`git_capture`], which
+/// also maps `/` to `-` for docker-tag safety).
+fn git_capture_raw(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     if !out.status.success() {
         return None;
@@ -102,8 +115,7 @@ fn git_capture(args: &[&str]) -> Option<String> {
     if s.is_empty() {
         None
     } else {
-        // Sanitize refs that are illegal in a docker tag (e.g. `feature/x`).
-        Some(s.replace('/', "-"))
+        Some(s)
     }
 }
 
@@ -347,50 +359,83 @@ fn native_platform() -> String {
     format!("linux/{}", arch)
 }
 
-/// Config key that maps git branches to image tags, e.g.
-/// `IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,*=snapshot`.
+/// Config key that maps git branch patterns to image tags, git-flow style:
+/// `IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,feature/*=preview,*=snapshot`.
 const BRANCH_TAG_KEY: &str = "IBX_IMAGE_TAG_BRANCH";
+
+/// Match `text` against a `*` glob: `*` stands for any run of characters,
+/// `/` included, and every other character is literal.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let mut segments = pattern.split('*');
+    let first = segments.next().unwrap_or_default();
+    let mut rest = match text.strip_prefix(first) {
+        Some(rest) => rest,
+        None => return false,
+    };
+    for segment in segments {
+        if segment.is_empty() {
+            continue; // `**` behaves like `*`
+        }
+        match rest.find(segment) {
+            Some(idx) => rest = &rest[idx + segment.len()..],
+            None => return false,
+        }
+    }
+    // A pattern that does not end in `*` must consume the whole branch name.
+    pattern.ends_with('*') || rest.is_empty()
+}
+
+/// How specific a pattern is: literal characters beat wildcards, so `main`
+/// outranks `release/1.*`, which outranks `release/*`, which outranks the
+/// `*` catch-all.
+fn pattern_specificity(pattern: &str) -> usize {
+    pattern.chars().filter(|c| *c != '*').count()
+}
 
 /// Pick the tags `spec` assigns to `branch`.
 ///
-/// `spec` is a comma-separated list of `<branch>=<tag>` entries: one tag per
-/// entry, no nesting (a bare entry without `=` is ignored). An exact branch
-/// name wins over the `*` wildcard, which is the fallback for every other
-/// branch; a branch with neither contributes no tags. Branch names are matched
-/// with `/` normalized to `-` so `feature/x=dev` also matches the sanitized
-/// form `git_branch()` reports.
+/// `spec` is a comma-separated list of `<pattern>=<tag>` entries — one tag per
+/// entry, an entry without `=` is ignored. Patterns are matched against both
+/// the raw branch name and its docker-safe `-` form, so `feature/x=...` and
+/// `feature-x=...` behave the same. Only the most specific matches win: an
+/// exact name outranks any glob, a longer glob outranks a shorter one, and
+/// `*` applies only when nothing else matched. A branch no entry matches
+/// contributes no tags.
 fn tags_for_branch(branch: &str, spec: &str) -> Vec<String> {
-    let mut exact: Vec<String> = Vec::new();
-    let mut wildcard: Vec<String> = Vec::new();
+    let sanitized = branch.replace('/', "-");
+    let mut best: Vec<String> = Vec::new();
+    let mut best_score = 0;
     for entry in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let Some((name, tag)) = entry.split_once('=') else {
+        let Some((pattern, tag)) = entry.split_once('=') else {
             continue;
         };
-        let (name, tag) = (name.trim(), tag.trim());
+        let (pattern, tag) = (pattern.trim(), tag.trim());
         if tag.is_empty() {
             continue;
         }
-        if name == branch || name.replace('/', "-") == branch {
-            exact.push(tag.to_string());
-        } else if name == "*" {
-            wildcard.push(tag.to_string());
+        if !(glob_match(pattern, branch) || glob_match(pattern, &sanitized)) {
+            continue;
+        }
+        let score = pattern_specificity(pattern);
+        if score > best_score {
+            best.clear();
+            best_score = score;
+        }
+        if score == best_score {
+            best.push(tag.to_string());
         }
     }
-    if exact.is_empty() {
-        wildcard
-    } else {
-        exact
-    }
+    best
 }
 
 /// The tags `IBX_IMAGE_TAG_BRANCH` assigns to the current git branch.
 ///
 /// `None` means "no per-branch configuration applies": the key is unset, the
-/// working tree is not git-managed, or the branch matches no entry. Callers
+/// working tree is not git-managed, or no entry matches the branch. Callers
 /// then fall back to `IBX_IMAGE_TAG`.
 pub fn branch_tags() -> Option<Vec<String>> {
     let spec = config::load_config().get_owned(BRANCH_TAG_KEY)?;
-    let branch = git_branch()?;
+    let branch = git_branch_name()?;
     let tags = tags_for_branch(&branch, &spec);
     (!tags.is_empty()).then_some(tags)
 }
@@ -938,22 +983,59 @@ pub fn scan(image: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::tags_for_branch;
+    use super::{glob_match, tags_for_branch};
 
     #[test]
-    fn exact_branch_beats_wildcard() {
-        let spec = "main=latest,develop=dev,*=snapshot";
+    fn exact_name_beats_glob_and_catch_all() {
+        let spec = "main=latest,develop=dev,feature/*=preview,*=snapshot";
         assert_eq!(tags_for_branch("main", spec), vec!["latest".to_string()]);
         assert_eq!(tags_for_branch("develop", spec), vec!["dev".to_string()]);
+        assert_eq!(
+            tags_for_branch("feature/login", spec),
+            vec!["preview".to_string()]
+        );
+        // A git-flow-free branch falls through to the catch-all.
+        assert_eq!(tags_for_branch("spike", spec), vec!["snapshot".to_string()]);
     }
 
     #[test]
-    fn wildcard_is_the_fallback() {
-        let spec = "main=latest,*=snapshot";
+    fn longer_glob_outranks_shorter_glob() {
+        let spec = "release/*=rc,release/1.*=canary,*=snapshot";
         assert_eq!(
-            tags_for_branch("feature-x", spec),
-            vec!["snapshot".to_string()]
+            tags_for_branch("release/1.2.0", spec),
+            vec!["canary".to_string()]
         );
+        assert_eq!(
+            tags_for_branch("release/2.0.0", spec),
+            vec!["rc".to_string()]
+        );
+    }
+
+    #[test]
+    fn catch_all_only_applies_when_nothing_else_matches() {
+        // `*` scores zero, so any literal match clears it.
+        let spec = "*=snapshot,main=latest";
+        assert_eq!(tags_for_branch("main", spec), vec!["latest".to_string()]);
+        // Several equally specific entries all apply.
+        let spec = "main=latest,MAIN=latest2";
+        assert!(tags_for_branch("main", spec).contains(&"latest".to_string()));
+    }
+
+    #[test]
+    fn both_spellings_of_a_slashed_branch_match() {
+        // Patterns are matched against the raw ref and its docker-safe form,
+        // so `feature/login=...` and `feature-login=...` are equivalent.
+        let expected = vec!["preview".to_string()];
+        assert_eq!(
+            tags_for_branch("feature/login", "feature/login=preview"),
+            expected
+        );
+        assert_eq!(
+            tags_for_branch("feature/login", "feature-login=preview"),
+            expected
+        );
+        // And the dashed pattern still matches a branch reported sanitized.
+        assert_eq!(tags_for_branch("feature/x", "feature-x=preview"), expected);
     }
 
     #[test]
@@ -964,12 +1046,16 @@ mod tests {
     }
 
     #[test]
-    fn slashes_are_normalized_when_matching() {
-        // `git_branch()` sanitizes refs, so both spellings must match.
-        let spec = "hotfix/urgent=staging";
-        assert_eq!(
-            tags_for_branch("hotfix-urgent", spec),
-            vec!["staging".to_string()]
-        );
+    fn glob_semantics() {
+        assert!(glob_match("feature/*", "feature/login"));
+        assert!(glob_match("*", "anything/at/all"));
+        assert!(glob_match("release/1.*", "release/1.2.0"));
+        assert!(!glob_match("release/1.*", "release/2.0.0"));
+        // Without a trailing `*` the pattern must match the whole name.
+        assert!(!glob_match("feature/", "feature/login"));
+        assert!(!glob_match("main", "main2"));
+        assert!(glob_match("main", "main"));
+        // `**` behaves like `*`.
+        assert!(glob_match("hotfix/**", "hotfix/a/b"));
     }
 }

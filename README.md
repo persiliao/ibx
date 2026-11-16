@@ -526,21 +526,27 @@ Variables understood:
 | `IBX_REGISTRY` | no | — | Registry host (e.g. `docker.io`, `ghcr.io`); **comma-separated** to push to multiple registries (e.g. `docker.io,ghcr.io`). Combined with `IBX_ORG` as `[registry/][org/]name`; overridden by `--registry` |
 | `IBX_ORG` | no | — | Organization / namespace under the registry (e.g. `myuser`); joined as `[registry/][org/]name`; overridden by `--org` |
 | `IBX_IMAGE_TAG` | no | today's date | Overridden by `--tag`; accepts comma-separated tags (e.g. `1,2,3`) |
-| `IBX_IMAGE_TAG_BRANCH` | no | — | Tags by git branch: comma-separated `<branch>=<tag>` entries, `*` as fallback; replaces `IBX_IMAGE_TAG` on a match, still overridden by `--tag` (see [Per-branch image tags](#per-branch-image-tags)) |
+| `IBX_IMAGE_TAG_BRANCH` | no | — | Tags by git branch: comma-separated `<pattern>=<tag>` entries with `*` globs, most specific match first, `*` as catch-all; replaces `IBX_IMAGE_TAG` on a match, still overridden by `--tag` (see [Per-branch image tags](#per-branch-image-tags)) |
 | `IBX_IMAGE_PLATFORM` | push/tar | — | e.g. `linux/amd64`; **ignored by `ibx build`** (which targets the host's native arch unless `--platform` is given) |
 | `IBX_DOCKER_TAR` | no | `app.tar` | Default tar name for `ibx tar` |
 
 ### Per-branch image tags
 
-`IBX_IMAGE_TAG_BRANCH` derives the tag from the current git branch so a single
-config serves every branch. The value is a comma-separated list of
-`<branch>=<tag>` entries; the current branch is matched exactly and `*` is the
-fallback for every other branch:
+`IBX_IMAGE_TAG_BRANCH` derives the tag from the current git branch, so one
+config covers a whole git-flow model. The value is a comma-separated list of
+`<pattern>=<tag>` entries; the branch name is matched against each pattern and
+`*` stands for any run of characters, `/` included:
 
 ```dotenv
 IBX_IMAGE_TAG=latest
-IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,*=snapshot
+IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,release/*=rc,feature/*=preview,*=snapshot
 ```
+
+The **most specific** match wins: an exact branch name outranks any glob, a
+longer glob (`release/1.*`) outranks a shorter one (`release/*`), and a bare `*`
+only applies when nothing else matched; equally specific entries all apply.
+Patterns are matched against the raw ref *and* its docker-safe `-` form, so
+`feature/login=x` and `feature-login=x` are the same rule.
 
 Tags resolve in this order: `--tag`, the branch mapping, `IBX_IMAGE_TAG`,
 today's date (`YYYYMMDD`). A branch with no entry — and a build outside a git
