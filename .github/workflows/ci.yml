@@ -1,10 +1,17 @@
 name: CI
 
+# Run by hand too (Actions -> CI -> Run workflow, pick any branch): a feature
+# branch gets its build and lint checked on every platform - Windows included,
+# the one whose cfg guards break silently - before it reaches develop. GitHub
+# only offers the trigger once this file, workflow_dispatch included, exists on
+# the default branch.
+
 on:
   push:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
