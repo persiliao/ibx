@@ -31,6 +31,14 @@ curl -L https://github.com/persiliao/ibx/releases/latest/download/ibx-linux-x86_
 chmod +x /usr/local/bin/ibx
 ```
 
+每个 release 都会发布 Linux、macOS、Windows 的 `x86_64` **和** `aarch64`
+构建（Windows 产物是内含 `ibx.exe` 的 `.zip`），并附带覆盖全部文件的
+`SHA256SUMS.txt`：
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
 每个 Linux 平台都会发布两份产物：`ibx-linux-<arch>` 需要 **glibc 2.17+**
 （RHEL/CentOS 7，2014 年，以及之后的一切发行版），而 `ibx-linux-<arch>-musl`
 完全静态，运行期不依赖任何东西。如果较老的机器拒绝运行默认构建：
@@ -131,12 +139,13 @@ make build              # 当前主机的 release 构建
 make build-macos        # universal macOS 二进制（arm64 + x86_64）-> dist/ibx
 make build-linux        # x86_64 + aarch64 Linux（glibc >= 2.17）
 make build-linux-musl   # x86_64 + aarch64 Linux（静态 musl，随处可发）
+make build-windows      # x86_64 Windows（mingw；发布产物用的是 MSVC）
 make check-linux        # 校验 Linux 二进制的 libc 兼容性
 make build-all          # 以上全部
 ```
 
 也可以使用等价的 `cargo` 别名（如 `cargo build-macos-arm64`、
-`cargo build-linux-x86_64`、`cargo build-linux-musl-arm64`）。
+`cargo build-linux-x86_64`、`cargo build-windows-x86_64`）。
 
 ### glibc 基线
 
@@ -168,15 +177,16 @@ OK   target/x86_64-unknown-linux-musl/release/ibx is statically linked (no libc 
 
 | 平台 | 目标三元组 | 说明 |
 |---|---|---|
-| macOS（universal） | `aarch64-apple-darwin`、`x86_64-apple-darwin` | 用 lipo 合并为 `dist/ibx` |
+| macOS | `aarch64-apple-darwin`、`x86_64-apple-darwin` | `make build-macos` 用 lipo 把两者合并为 `dist/ibx` |
 | Linux（glibc） | `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu` | 需要 glibc >= 2.17（`LINUX_GLIBC`） |
 | Linux（静态） | `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl` | 运行期不依赖 libc；用于连 glibc 2.17 都没有的老机器 |
+| Windows | `x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc` | 在 Windows runner 上构建；`make build-windows` 交叉出来的 mingw（`windows-gnu`）二进制仅用于本地 |
 
-**不支持 Windows**，release workflow 也不再发布任何 Windows 产物。`ibx` 使用了
-仅 Unix 可用的 libc 调用（`config user` 里的 `geteuid`、时钟工具里的
-`localtime_r`），因此无法为 `windows-gnu`/`windows-msvc` 编译：这些调用**没有**
-平台保护，本机 Windows 构建会直接失败而不是降级。若要支持，需要给这些调用加
-条件编译，并把 `localtime_r` 换成 Windows 的 `localtime_s`（注意参数顺序相反）。
+**Windows 说明。** `ibx.exe` 只是去调用 `docker`，因此需要 Docker (Desktop)
+在 `PATH` 中。仅 Unix 可用的部分已按平台加保护：`ibx config user` 仍然只在
+Linux 可用；`ibx config daemon` 修改 Docker Desktop 的
+`%APPDATA%\Docker\settings.json`；`ibx completions` 的自动安装只覆盖 zsh、
+bash、fish，Windows 请用 `ibx completions powershell --print` 自行放置脚本。
 
 ---
 
@@ -251,7 +261,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `scan`   | — | 扫描镜像漏洞（`docker scout`） |
 | `init`   | — | 生成 `.ibx` 配置文件 |
 | `doctor` | — | 检查 Docker / buildx / 配置健康度 |
-| `config` | `user` / `daemon` / `all` | Docker 主机配置助手：`ibx config user`（仅 Linux）把当前用户加入 `docker` 组；`ibx config daemon` 修改常用 daemon 参数（`--registry-mirror`、`--insecure-registry`、`--data-root`、`--log-driver`、`--log-max-size`、`--log-max-file`、`--dns`、`--storage-driver`、`--cgroup-driver`），支持 **Linux 与 macOS** —— Linux 改 `/etc/docker/daemon.json`，macOS 改 Docker Desktop 的 `settings.json`；`ibx config`（不带子命令）两者都执行 |
+| `config` | `user` / `daemon` / `all` | Docker 主机配置助手：`ibx config user`（仅 Linux）把当前用户加入 `docker` 组；`ibx config daemon` 修改常用 daemon 参数（`--registry-mirror`、`--insecure-registry`、`--data-root`、`--log-driver`、`--log-max-size`、`--log-max-file`、`--dns`、`--storage-driver`、`--cgroup-driver`），支持 **Linux、macOS 与 Windows** —— Linux 改 `/etc/docker/daemon.json`，macOS/Windows 改 Docker Desktop 的 `settings.json`；`ibx config`（不带子命令）两者都执行 |
 | `completions` | — | 安装 shell 补全脚本（自动识别 `$SHELL`；`--print` 输出到标准输出） |
 | `compose` | `c` | 依据 `.ibx` 生成最佳实践的 `docker-compose.yml`，并一键更新/重建服务（`init` / `up` / `down`；默认 `up`） |
 | `help`   | — | 查看帮助（也可用 `--help`） |

@@ -1,5 +1,9 @@
 name: Release
 
+# One tag push builds every published artifact, then a single job opens the
+# GitHub Release. Publishing happens only after the whole matrix is green, so a
+# broken architecture can never leave a half-populated release behind.
+
 on:
   push:
     tags:
@@ -19,19 +23,23 @@ env:
   ZIG_VERSION: "0.17.0"
 
 jobs:
-  release:
+  build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, name: ibx-linux-x86_64 }
+          # `smoke: true` marks the artifacts the runner can actually execute;
+          # the others are cross-compiled and only inspected statically.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-latest, name: ibx-linux-x86_64, smoke: true }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-latest, name: ibx-linux-aarch64 }
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, name: ibx-linux-x86_64-musl }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, name: ibx-linux-x86_64-musl, smoke: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, name: ibx-linux-aarch64-musl }
-          - { target: aarch64-apple-darwin, os: macos-latest, name: ibx-macos-aarch64 }
+          - { target: aarch64-apple-darwin, os: macos-latest, name: ibx-macos-aarch64, smoke: true }
           - { target: x86_64-apple-darwin, os: macos-latest, name: ibx-macos-x86_64 }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest, name: ibx-windows-x86_64, smoke: true }
+          - { target: aarch64-pc-windows-msvc, os: windows-latest, name: ibx-windows-aarch64 }
     steps:
       - uses: actions/checkout@v4
 
@@ -60,17 +68,67 @@ jobs:
             # Pin the glibc baseline; musl builds are static and need none.
             *-linux-gnu)  cargo zigbuild --release --target "${{ matrix.target }}.${LINUX_GLIBC}" ;;
             *-linux-musl) cargo zigbuild --release --target "${{ matrix.target }}" ;;
+            # macOS and Windows are built natively by their own runners.
             *)            cargo build --release --target "${{ matrix.target }}" ;;
           esac
 
       - name: Verify Linux compatibility
         if: contains(matrix.target, 'linux')
+        shell: bash
         run: tools/check-linux.sh "target/${{ matrix.target }}/release/ibx"
 
-      - name: Package
-        run: tar -czf ${{ matrix.name }}.tar.gz -C target/${{ matrix.target }}/release ibx
+      - name: Smoke test
+        if: matrix.smoke
+        shell: bash
+        run: |
+          exe="target/${{ matrix.target }}/release/ibx"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            exe="$exe.exe"
+          fi
+          "$exe" --version
 
-      - name: Upload to GitHub Release
+      - name: Package (tar.gz)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: tar -czf "${{ matrix.name }}.tar.gz" -C "target/${{ matrix.target }}/release" ibx
+
+      - name: Package (zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'pkg'
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/ibx.exe" $stage
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stage, (Join-Path $PWD '${{ matrix.name }}.zip'))
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}.*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: cd dist && sha256sum -- * > SHA256SUMS.txt
+
+      - name: Publish
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.name }}.tar.gz
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: dist/*
+          fail_on_unmatched_files: true

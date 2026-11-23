@@ -32,6 +32,14 @@ curl -L https://github.com/persiliao/ibx/releases/latest/download/ibx-linux-x86_
 chmod +x /usr/local/bin/ibx
 ```
 
+Every release ships `x86_64` **and** `aarch64` builds for Linux, macOS and
+Windows (Windows artifacts are `.zip` archives holding `ibx.exe`), together with
+a `SHA256SUMS.txt` covering the whole set:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
 Every Linux platform ships twice: `ibx-linux-<arch>` needs **glibc 2.17+**
 (RHEL/CentOS 7, 2014, and anything newer), while `ibx-linux-<arch>-musl` is
 fully static and needs nothing at runtime. If an older host rejects the
@@ -138,12 +146,13 @@ make build              # host release build
 make build-macos        # universal macOS binary (arm64 + x86_64) -> dist/ibx
 make build-linux        # x86_64 + aarch64 Linux (glibc >= 2.17)
 make build-linux-musl   # x86_64 + aarch64 Linux (static musl — easy to ship)
+make build-windows      # x86_64 Windows (mingw; the release ships MSVC)
 make check-linux        # verify the Linux binaries' libc compatibility
 make build-all          # everything above
 ```
 
 Or use the equivalent `cargo` aliases (e.g. `cargo build-macos-arm64`,
-`cargo build-linux-x86_64`, `cargo build-linux-musl-arm64`).
+`cargo build-linux-x86_64`, `cargo build-windows-x86_64`).
 
 ### glibc baseline
 
@@ -177,17 +186,17 @@ OK   target/x86_64-unknown-linux-musl/release/ibx is statically linked (no libc 
 
 | Platform | Target triples | Notes |
 |---|---|---|
-| macOS (universal) | `aarch64-apple-darwin`, `x86_64-apple-darwin` | lipo-merged into `dist/ibx` |
+| macOS | `aarch64-apple-darwin`, `x86_64-apple-darwin` | `make build-macos` lipo-merges both into `dist/ibx` |
 | Linux (glibc) | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | needs glibc >= 2.17 (`LINUX_GLIBC`) |
 | Linux (static) | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | no libc dependency at runtime; use it on hosts too old for glibc 2.17 |
+| Windows | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | built on Windows runners; `make build-windows` cross-builds the mingw (`windows-gnu`) exe instead |
 
-**Windows is not supported** and the release workflow publishes no Windows
-artifact. `ibx` uses Unix-only libc calls (`geteuid` in `config user`,
-`localtime_r` in the clock helper), so it does not compile for
-`windows-gnu`/`windows-msvc`: the calls are **not** behind platform guards, so
-a native Windows build fails rather than degrades. Supporting it would mean
-gating those calls and replacing `localtime_r` with the Windows
-`localtime_s` (note the reversed argument order).
+**Windows notes.** `ibx.exe` only shells out to `docker`, so Docker (Desktop)
+has to be on `PATH`. The Unix-only pieces are gated per platform: `ibx config
+user` stays Linux-only, `ibx config daemon` edits Docker Desktop's
+`%APPDATA%\Docker\settings.json`, and `ibx completions` writes the PowerShell
+script where you put it yourself (`ibx completions powershell --print`) because
+automatic install covers zsh, bash and fish.
 
 ---
 
@@ -263,7 +272,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `scan`   | — | Scan an image for vulnerabilities (`docker scout`) |
 | `init`   | — | Write a `.ibx` configuration file |
 | `doctor` | — | Check Docker / buildx / config health |
-| `config` | `user` / `daemon` / `all` | Host configuration helpers: `ibx config user` (Linux only) adds the current user to the `docker` group; `ibx config daemon` edits common daemon params (`--registry-mirror`, `--insecure-registry`, `--data-root`, `--log-driver`, `--log-max-size`, `--log-max-file`, `--dns`, `--storage-driver`, `--cgroup-driver`) on **Linux and macOS** — Linux uses `/etc/docker/daemon.json`, macOS edits Docker Desktop `settings.json`; `ibx config` (no sub) runs both |
+| `config` | `user` / `daemon` / `all` | Host configuration helpers: `ibx config user` (Linux only) adds the current user to the `docker` group; `ibx config daemon` edits common daemon params (`--registry-mirror`, `--insecure-registry`, `--data-root`, `--log-driver`, `--log-max-size`, `--log-max-file`, `--dns`, `--storage-driver`, `--cgroup-driver`) on **Linux, macOS and Windows** — Linux uses `/etc/docker/daemon.json`, macOS/Windows edit Docker Desktop `settings.json`; `ibx config` (no sub) runs both |
 | `completions` | — | Install a shell completion script (auto-detects `$SHELL`; `--print` to stdout) |
 | `compose` | `c` | Generate a best-practice `docker-compose.yml` from `.ibx` and one-click update/recreate the service (`init` / `up` / `down`; `up` is the default) |
 | `help`   | — | Show help (also `--help`) |
