@@ -188,6 +188,21 @@ Linux 可用；`ibx config daemon` 修改 Docker Desktop 的
 `%APPDATA%\Docker\settings.json`；`ibx completions` 的自动安装只覆盖 zsh、
 bash、fish，Windows 请用 `ibx completions powershell --print` 自行放置脚本。
 
+### 发布产物
+
+`make build-all` 只是把 `dist/` 填满；真正给大家下载的产物来自 Release
+workflow（`.github/workflows/release.yml`），它先把整个矩阵构建通过，再一次性发布：
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0   # 全量构建后发布
+```
+
+同一个 workflow 也能手动执行 —— Actions → Release → Run workflow —— 用来预演：
+选好分支、填好版本号，**Publish** 不勾选时只构建并打包（产物汇总在
+`release-bundle` 里，含 `SHA256SUMS.txt`），不开 Release；勾选 **Publish** 就会用你
+填的版本号开 Release，标签打在所构建的那个 commit 上，所以请从真正要发布的分支
+触发。
+
 ---
 
 ## Shell 补全

@@ -198,6 +198,23 @@ user` stays Linux-only, `ibx config daemon` edits Docker Desktop's
 script where you put it yourself (`ibx completions powershell --print`) because
 automatic install covers zsh, bash and fish.
 
+### Publishing artifacts
+
+`make build-all` only fills `dist/`; what people download comes from the Release
+workflow (`.github/workflows/release.yml`), which builds the whole matrix and
+publishes only once every target is green:
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0   # build everything, then publish
+```
+
+The same workflow can be run by hand — Actions → Release → Run workflow — to
+rehearse that: pick the branch, type a version, and leave **Publish** unticked to
+build and package everything (the `release-bundle` artifact, `SHA256SUMS.txt`
+included) without opening a release. Ticking **Publish** opens the release under
+the version you typed and creates the tag on the commit being built, so run it
+from the branch you mean to ship.
+
 ---
 
 ## Shell completion

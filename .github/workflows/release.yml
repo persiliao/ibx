@@ -3,11 +3,30 @@ name: Release
 # One tag push builds every published artifact, then a single job opens the
 # GitHub Release. Publishing happens only after the whole matrix is green, so a
 # broken architecture can never leave a half-populated release behind.
+#
+# The workflow can also be run by hand (Actions -> Run workflow). A manual run
+# builds and packages the whole matrix but stops before publishing unless
+# "Publish" is ticked, so the release can be rehearsed on develop without
+# shipping anything. The version input names the release; publishing creates the
+# tag at the commit being built, so publish it from the branch you mean to ship.
+#
+# Note: GitHub only offers the trigger once this file, workflow_dispatch
+# included, exists on the default branch.
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, e.g. v0.1.0"
+        required: true
+        type: string
+      publish:
+        description: "Publish the GitHub Release (unticked: build and package only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -21,6 +40,8 @@ env:
   # Keep in sync with LINUX_GLIBC in the Makefile.
   LINUX_GLIBC: "2.17"
   ZIG_VERSION: "0.17.0"
+  # Version being released: the tag that triggered the run, or the manual input.
+  VERSION: ${{ github.event.inputs.version || github.ref_name }}
 
 jobs:
   build:
@@ -125,10 +146,21 @@ jobs:
       - name: Checksums
         run: cd dist && sha256sum -- * > SHA256SUMS.txt
 
+      # Uploaded even when nothing is published: a build-only manual run then
+      # hands over exactly the file set, checksums included, a real release
+      # would ship.
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+
       - name: Publish
+        if: github.event_name != 'workflow_dispatch' || github.event.inputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ env.VERSION }}
           generate_release_notes: true
           files: dist/*
           fail_on_unmatched_files: true
