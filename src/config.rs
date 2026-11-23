@@ -3,7 +3,7 @@
 //! The config is searched with the same priority as the original shell helper:
 //! 1. `${PWD}/<name>`            (current working directory)
 //! 2. `<exe_dir>/<name>`         (directory of the `ibx` executable)
-//! 3. `${HOME}/<name>`           (user home)
+//! 3. `${HOME}/<name>`           (user home; `${USERPROFILE}` on Windows)
 //!
 //! where `<name>` defaults to `.ibx` but can be overridden through the
 //! `IBX_CONFIG` environment variable (a bare name is searched in the three
@@ -19,6 +19,14 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+
+/// The user home directory, or `None` when the platform exposes neither
+/// `$HOME` (Unix) nor `$USERPROFILE` (Windows).
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
 
 /// The configuration file name, overridable via the `IBX_CONFIG` environment
 /// variable. Only the file name is overridable; the search directories stay the
@@ -44,8 +52,8 @@ pub fn find_config() -> Option<PathBuf> {
                 candidates.push(parent.join(&name));
             }
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            candidates.push(PathBuf::from(home).join(&name));
+        if let Some(home) = home_dir() {
+            candidates.push(home.join(&name));
         }
     }
 

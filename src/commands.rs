@@ -581,11 +581,9 @@ enum DaemonTarget {
 
 /// Resolve the daemon configuration target for the current OS, or error on
 /// unsupported platforms. `config user` stays Linux-only; `config daemon`
-/// covers the two platforms ibx ships for (Linux and macOS).
+/// covers every platform ibx ships for (Linux, macOS and Windows).
 fn daemon_target() -> Result<DaemonTarget> {
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .context("could not determine the user home directory")?;
+    let home = config::home_dir().context("could not determine the user home directory")?;
     match std::env::consts::OS {
         "linux" => Ok(DaemonTarget::DirectFile(PathBuf::from(
             "/etc/docker/daemon.json",
@@ -593,6 +591,14 @@ fn daemon_target() -> Result<DaemonTarget> {
         "macos" => Ok(DaemonTarget::DesktopSettings(
             home.join("Library/Containers/com.docker.docker/Data/settings.json"),
         )),
+        "windows" => {
+            let appdata = std::env::var("APPDATA")
+                .map(PathBuf::from)
+                .context("APPDATA is not set; cannot locate Docker Desktop settings")?;
+            Ok(DaemonTarget::DesktopSettings(
+                appdata.join("Docker/settings.json"),
+            ))
+        }
         other => bail!("`ibx config daemon` is not supported on {other}"),
     }
 }
@@ -607,11 +613,11 @@ fn read_json_value(path: &Path) -> Result<serde_json::Value> {
     serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON", path.display()))
 }
 
-/// Edit common parameters in the Docker daemon configuration. Works on Linux
-/// and macOS; the config location is auto-detected per platform: native Linux
-/// Docker uses `/etc/docker/daemon.json` (root required), while macOS Docker
-/// Desktop stores it inside `settings.json` under the `dockerDaemonConfig`
-/// key. Only the requested keys are set; everything else in the existing config
+/// Edit common parameters in the Docker daemon configuration. Works on Linux,
+/// macOS, and Windows; the config location is auto-detected per platform:
+/// native Linux Docker uses `/etc/docker/daemon.json` (root required), while
+/// macOS / Windows Docker Desktop stores it inside `settings.json` under the
+/// `dockerDaemonConfig` key. Only the requested keys are set; everything else in the existing config
 /// is preserved.
 pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
     // Nothing requested: don't touch the config.
@@ -792,9 +798,7 @@ pub fn completions(args: &CompletionsArgs) -> Result<()> {
     }
 
     // Determine the install destination per shell + OS.
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let home = config::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let (dir, filename) = completion_install_path(shell, &home)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
     let dest = dir.join(&filename);

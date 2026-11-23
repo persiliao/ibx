@@ -78,7 +78,7 @@ pub enum Commands {
     /// Check the Docker / buildx environment health
     Doctor,
 
-    /// Host configuration helpers for Docker: add the current user to the docker group (Linux only) and edit common daemon.json settings (Linux and macOS)
+    /// Host configuration helpers for Docker: add the current user to the docker group (Linux only) and edit common daemon.json settings (all platforms)
     Config(ConfigCmd),
 
     /// Generate (or install) a shell completion script
@@ -392,7 +392,7 @@ pub enum ConfigSubcommand {
     /// Add the current user to the docker group so Docker runs without sudo (Linux only)
     User,
 
-    /// Edit common Docker daemon configuration (Linux and macOS; on macOS this updates Docker Desktop settings)
+    /// Edit common Docker daemon configuration (all platforms; on macOS/Windows this updates Docker Desktop settings)
     Daemon(Box<DaemonArgs>),
 
     /// Apply both user-group (Linux only) and daemon configuration (default when run with no subcommand)
@@ -400,7 +400,7 @@ pub enum ConfigSubcommand {
 }
 
 /// Parameters edited in the Docker daemon configuration by `ibx config daemon`.
-/// On Linux this is `/etc/docker/daemon.json`; on macOS it is the
+/// On Linux this is `/etc/docker/daemon.json`; on macOS/Windows it is the
 /// `dockerDaemonConfig` field of Docker Desktop's `settings.json`. Each provided
 /// flag overrides that key (other existing keys are preserved).
 #[derive(Args, Debug, Clone, Default)]
