@@ -366,12 +366,6 @@ pub fn dangling_ids() -> Result<Vec<String>> {
         .collect())
 }
 
-/// Collect the full, de-duplicated list of tags for this build.
-///
-/// Both the `--tag` CLI flag and the `IBX_IMAGE_TAG` config value accept
-/// comma-separated tags (e.g. `1,2,3` expands to three tags). Each entry is
-/// split, trimmed, and empty segments are skipped; the final list is
-/// de-duplicated.
 /// The host's own Docker target platform, e.g. `linux/arm64` on Apple Silicon
 /// or `linux/amd64` on an x86_64 machine. Container builds always target Linux,
 /// so the OS part is fixed to `linux` regardless of the host OS.
@@ -470,6 +464,13 @@ pub fn branch_tags() -> Option<Vec<String>> {
     (!tags.is_empty()).then_some(tags)
 }
 
+/// Collect the full, de-duplicated list of tags for this build.
+///
+/// Both the `--tag` CLI flag and the `IBX_IMAGE_TAG` config value accept
+/// comma-separated tags (e.g. `1,2,3` expands to three tags). Each entry is
+/// split, trimmed, and empty segments are skipped; the final list is
+/// de-duplicated. Everything can cancel out — `--tag ,` for instance leaves no
+/// tag at all — so callers must handle an empty list.
 fn resolve_tags(opts: &BuildOpts) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     let mut push = |t: String| {
@@ -624,6 +625,11 @@ pub fn build_buildx_cmd(
     };
 
     let tags = resolve_tags(opts);
+    // Nothing to name the image with (`--tag ,`, an empty IBX_IMAGE_TAG, ...).
+    // Without this guard the primary ref below indexes into an empty list.
+    if tags.is_empty() {
+        bail!("no image tag resolved: every --tag / IBX_IMAGE_TAG value was empty");
+    }
     let primary_ref = format!("{}:{}", tag_bases[0], tags[0]);
     // Cross product of tag bases × tags (e.g. every pushed ref).
     let tag_refs: Vec<String> = tag_bases
@@ -1073,6 +1079,17 @@ mod tests {
         assert!(tags_for_branch("topic", "main=latest").is_empty());
         // Malformed entries (no `=`, empty tag) are ignored.
         assert!(tags_for_branch("topic", "main,main=").is_empty());
+    }
+
+    #[test]
+    fn separators_only_tags_resolve_to_none() {
+        // `--tag ,` and `--tag ' '` are accepted by clap and filtered out as
+        // empty segments, which used to index-panic when the build was built.
+        let opts = super::BuildOpts {
+            tag: vec![",".to_string(), " ".to_string()],
+            ..Default::default()
+        };
+        assert!(super::resolve_tags(&opts).is_empty());
     }
 
     #[test]
