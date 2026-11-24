@@ -519,6 +519,21 @@ pub fn config_all(args: &DaemonArgs) -> Result<()> {
     Ok(())
 }
 
+/// The account `ibx config user` adds to the `docker` group.
+///
+/// The command needs root, so it is normally run through `sudo`, where
+/// `$SUDO_USER` is the human who actually lacks the group and `$USER` may well be
+/// `root` (`su -`, `sudo -i`) — adding root would change nothing for them.
+fn docker_group_user(sudo_user: Option<&str>, user: Option<&str>) -> String {
+    [sudo_user, user]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .unwrap_or("root")
+        .to_string()
+}
+
 /// Add the current user to the `docker` group so Docker can run without sudo.
 /// Linux only; requires root.
 pub fn config_user() -> Result<()> {
@@ -529,7 +544,10 @@ pub fn config_user() -> Result<()> {
         bail!("root privileges required (run `ibx config user` with sudo)");
     }
 
-    let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+    let user = docker_group_user(
+        std::env::var("SUDO_USER").ok().as_deref(),
+        std::env::var("USER").ok().as_deref(),
+    );
 
     let group_exists = std::process::Command::new("getent")
         .args(["group", "docker"])
@@ -923,4 +941,23 @@ fn ensure_zsh_fpath(home: &Path) -> Result<()> {
         .with_context(|| format!("failed to update {}", rc.display()))?;
     logger::info(&format!("Prepended completion fpath to {}", rc.display()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::docker_group_user;
+
+    /// `ibx config user` runs as root, so the account that needs the group comes
+    /// from sudo's environment rather than from `$USER`.
+    #[test]
+    fn the_sudoing_user_gets_the_docker_group() {
+        assert_eq!(
+            docker_group_user(Some("dev"), Some("root")),
+            "dev".to_string()
+        );
+        // Run as root without sudo: the account in hand is the only candidate.
+        assert_eq!(docker_group_user(None, Some("dev")), "dev".to_string());
+        // Neither is usable (minimal service environments).
+        assert_eq!(docker_group_user(Some("  "), Some("")), "root".to_string());
+    }
 }
