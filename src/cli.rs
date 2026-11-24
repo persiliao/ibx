@@ -749,8 +749,9 @@ pub enum ComposeSubcommand {
     #[command(alias = "gen")]
     Init(ComposeArgs),
 
-    /// Pull the latest image and recreate the service — one-click update
-    /// (alias: u)
+    /// Pull the latest image and recreate the service — one-click update. With no
+    /// registry configured there is nothing to pull, so the service is recreated
+    /// from the image on this host (alias: u)
     #[command(alias = "u")]
     Up(ComposeArgs),
 

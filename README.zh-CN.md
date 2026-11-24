@@ -477,7 +477,7 @@ docker buildx inspect --bootstrap multi
 | 子命令 | 别名 | 说明 |
 |---|---|---|
 | `init`  | `gen` | 依据 `.ibx` 生成 `docker-compose.yml`（覆盖前会询问；`--force` 跳过询问） |
-| `up`    | `u` | **一键更新：** 文件缺失则先生成，然后 `docker compose pull`，再 `up -d --force-recreate` |
+| `up`    | `u` | **一键更新：** 文件缺失则先生成，然后 `docker compose pull`，再 `up -d --force-recreate`。未配置镜像仓库时无处可拉，会跳过 pull，直接用本机镜像重建服务 |
 | `down`  | — | 停止并移除服务（`docker compose down --remove-orphans`） |
 
 `ibx compose` 不带子命令时默认执行 `up`，所以整条刷新链路就是一条命令：

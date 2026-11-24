@@ -499,7 +499,7 @@ few compose-specific ones, and every CLI flag overrides its config counterpart.
 | Subcommand | Aliases | Description |
 |---|---|---|
 | `init`  | `gen` | Generate `docker-compose.yml` from `.ibx` (prompts before overwriting; `--force` to skip the prompt) |
-| `up`    | `u` | **One-click update:** generate the file if missing, `docker compose pull`, then `up -d --force-recreate` |
+| `up`    | `u` | **One-click update:** generate the file if missing, `docker compose pull`, then `up -d --force-recreate`. With no registry configured there is nothing to pull, so the pull is skipped and the service is recreated from the image on this host |
 | `down`  | — | Stop and remove the service (`docker compose down --remove-orphans`) |
 
 `ibx compose` with no subcommand defaults to `up`, so the whole refresh loop is a

@@ -36,10 +36,7 @@ fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
         })?,
     };
 
-    let registry = match &args.registry {
-        Some(r) => first_split(r),
-        None => cfg.get_owned("IBX_REGISTRY").and_then(|r| first_split(&r)),
-    };
+    let registry = resolve_registry(args);
 
     let org = match &args.org {
         Some(o) => {
@@ -98,6 +95,18 @@ fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
         base = format!("{}/{}", base, app_name);
     }
     Ok(format!("{}:{}", base, tag))
+}
+
+/// The registry the compose image comes from: `--registry` (first
+/// comma-separated value) overrides the first `IBX_REGISTRY` entry. `None` means
+/// the reference is a bare name with no registry to pull it from.
+fn resolve_registry(args: &ComposeArgs) -> Option<String> {
+    match &args.registry {
+        Some(r) => first_split(r),
+        None => config::load_config()
+            .get_owned("IBX_REGISTRY")
+            .and_then(|r| first_split(&r)),
+    }
 }
 
 /// Take the first non-empty, comma-separated segment of `s`.
@@ -368,8 +377,19 @@ pub fn up(args: &ComposeArgs) -> Result<()> {
         bail!("Docker daemon is not accessible");
     }
 
-    logger::info("Pulling the latest image(s)...");
-    run_compose(&args.file, &["pull"])?;
+    // Only a registry-backed image has something to pull. Without a registry the
+    // generated file names an image built on this host, and `docker compose pull`
+    // answers "pull access denied" — which used to abort the one-click update
+    // before anything was recreated.
+    if resolve_registry(args).is_some() {
+        logger::info("Pulling the latest image(s)...");
+        run_compose(&args.file, &["pull"])?;
+    } else {
+        logger::tip(
+            "No registry configured (IBX_REGISTRY / --registry): skipping the pull and \
+             recreating from the image on this host",
+        );
+    }
 
     logger::info("Recreating the service with the updated image...");
     run_compose(&args.file, &["up", "-d", "--force-recreate"])?;
