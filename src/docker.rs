@@ -874,18 +874,35 @@ pub fn preview_build(opts: &BuildOpts, default_tar: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Render a `Command` as a copy-pasteable shell string (best effort).
+/// Render a `Command` as a shell string that reproduces it when pasted.
 pub fn render_cmd(cmd: &Command) -> String {
-    let mut parts = vec![cmd.get_program().to_string_lossy().to_string()];
+    let mut parts = vec![shell_arg(&cmd.get_program().to_string_lossy())];
     for a in cmd.get_args() {
-        let s = a.to_string_lossy();
-        if s.contains(' ') || s.contains('=') && s.contains(',') {
-            parts.push(format!("'{}'", s));
-        } else {
-            parts.push(s.to_string());
-        }
+        parts.push(shell_arg(&a.to_string_lossy()));
     }
     parts.join(" ")
+}
+
+/// Quote one argument for the rendering above unless every character of it is
+/// innocent in a POSIX shell.
+///
+/// Anything else has to be quoted to mean the same thing twice: a `*` would be
+/// globbed, a `$` expanded, a leading `~` replaced by the home directory — none
+/// of which happens to the argument ibx hands docker, so quoting is the faithful
+/// rendering there too.
+fn shell_arg(arg: &str) -> String {
+    let safe = |c: char| {
+        matches!(c,
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' | '/' | ':' | '='
+            | ',' | '+' | '@' | '%'
+        )
+    };
+    if !arg.is_empty() && arg.chars().all(safe) {
+        arg.to_string()
+    } else {
+        // Close the quote, insert an escaped one, reopen: `it's` -> `'it'\''s'`.
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
 }
 
 /// `docker run --rm <image> [args...]`
@@ -1142,6 +1159,32 @@ mod tests {
             "type=oci,dest=app.tar".to_string()
         );
     }
+
+    /// The dry-run rendering is meant to be pasted back into a shell, so values
+    /// the shell would interpret have to survive the round trip.
+    #[test]
+    fn rendered_commands_reproduce_their_arguments() {
+        use std::process::Command;
+
+        let mut cmd = Command::new("docker");
+        cmd.args(["buildx", "build", "-t", "svc:latest", "--platform"]);
+        cmd.arg("linux/amd64,linux/arm64")
+            .arg("--build-arg")
+            .arg("GREETING=hello world")
+            .arg("--label")
+            .arg("ci.job=nightly")
+            .arg("--secret")
+            .arg("id=token,src=secrets/*.env")
+            .arg("--build-arg")
+            .arg("MSG=it's here");
+        assert_eq!(
+            super::render_cmd(&cmd),
+            "docker buildx build -t svc:latest --platform linux/amd64,linux/arm64 \
+             --build-arg 'GREETING=hello world' --label ci.job=nightly \
+             --secret 'id=token,src=secrets/*.env' --build-arg 'MSG=it'\\''s here'"
+        );
+    }
+
     #[test]
     fn separators_only_tags_resolve_to_none() {
         // `--tag ,` and `--tag ' '` are accepted by clap and filtered out as
