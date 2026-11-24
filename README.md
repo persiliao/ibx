@@ -276,7 +276,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `build`  | `load`, `l` | Build the image locally and load it into the Docker daemon |
 | `push`   | `p` | Build **and** push to a registry (multi-platform) |
 | `tar`    | `t` | Build and export the image to a `.tar` file |
-| `test`   | `preview` | Preview every build output (build / push / tar) and `prune` as a dry run, without touching Docker |
+| `test`   | `preview` | Preview every build output (build / push / tar) and `prune` as a dry run; nothing is built or pushed |
 | `run`    | — | Build locally then `docker run` it for a quick smoke test |
 | `pull`   | — | `docker pull` every locally known image |
 | `clean`  | — | Remove dangling images |
@@ -294,8 +294,14 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `compose` | `c` | Generate a best-practice `docker-compose.yml` from `.ibx` and one-click update/recreate the service (`init` / `up` / `down`; `up` is the default) |
 | `help`   | — | Show help (also `--help`) |
 
-`build` / `push` / `tar` run a pre-flight `doctor` check and abort if the
-environment is not healthy.
+`build` / `push` / `tar` / `run` / `test` run the read-only `doctor` check first
+and abort if the environment is not healthy, so even `ibx test` — which builds
+nothing — needs a reachable Docker daemon.
+
+For the command groups (`builder`, `compose`, `config`) options may be written on
+either side of the subcommand: `ibx compose --file prod.yml up` is
+`ibx compose up -f prod.yml`, and the one written after the subcommand wins when
+both are given.
 
 ### Shared build options
 

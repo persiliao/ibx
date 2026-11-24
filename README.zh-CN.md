@@ -263,7 +263,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `build`  | `load`、`l` | 本地构建镜像并加载进 Docker daemon |
 | `push`   | `p` | 构建**并**推送到镜像仓库（多平台） |
 | `tar`    | `t` | 构建并导出为 `.tar` 文件 |
-| `test`   | `preview` | 以 dry-run 方式预览所有构建输出（build / push / tar）与 `prune`，完全不碰 Docker |
+| `test`   | `preview` | 以 dry-run 方式预览所有构建输出（build / push / tar）与 `prune`，不构建也不推送 |
 | `run`    | — | 本地构建后 `docker run` 一下，做冒烟测试 |
 | `pull`   | — | `docker pull` 所有本地已知的镜像 |
 | `clean`  | — | 清理悬空镜像 |
@@ -281,7 +281,11 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `compose` | `c` | 依据 `.ibx` 生成最佳实践的 `docker-compose.yml`，并一键更新/重建服务（`init` / `up` / `down`；默认 `up`） |
 | `help`   | — | 查看帮助（也可用 `--help`） |
 
-`build` / `push` / `tar` 会先执行一次 `doctor` 预检，环境不健康就中止。
+`build` / `push` / `tar` / `run` / `test` 会先执行一次只读的 `doctor` 预检，环境不健康就中止，
+因此连不构建任何东西的 `ibx test` 也需要一个可访问的 Docker daemon。
+
+命令组（`builder`、`compose`、`config`）的选项写在子命令前后都可以：`ibx compose --file prod.yml up`
+等价于 `ibx compose up -f prod.yml`；两处都写时以子命令后面的为准。
 
 ### 通用构建选项
 
