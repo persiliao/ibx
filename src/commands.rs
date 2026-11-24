@@ -312,16 +312,6 @@ pub fn builder(args: &BuilderArgs) -> Result<()> {
 /// GC / cache-limit config. Useful for applying new cache caps, which only
 /// take effect at creation time. Alias: `ibx rb`.
 pub fn rebuild(args: &BuilderArgs) -> Result<()> {
-    // Warn when the requested cache cap exceeds the recommended 10GB ceiling.
-    if let Some(bytes) = docker::parse_size_bytes(&args.cache_max) {
-        if bytes > docker::CACHE_MAX_LIMIT_BYTES {
-            logger::warn(&format!(
-                "cache-max {} exceeds the recommended 10GB ceiling; the new builder will be created with this cap",
-                args.cache_max
-            ));
-        }
-    }
-
     if docker::builder_exists(&args.name) {
         logger::info(&format!("Removing existing builder '{}'...", args.name));
         docker::remove_builder(&args.name)?;
@@ -337,6 +327,17 @@ pub fn rebuild(args: &BuilderArgs) -> Result<()> {
 /// Generate the buildkitd.toml (unless --config is supplied) and create the
 /// builder with GC / cache-limit config. Shared by `builder` and `rebuild`.
 fn create_builder_with_config(args: &BuilderArgs) -> Result<()> {
+    // The cap is baked into the generated buildkitd.toml, so say so on every
+    // creation path — `--cache-max` advertises the warning, not just `rebuild`.
+    if let Some(bytes) = docker::parse_size_bytes(&args.cache_max) {
+        if bytes > docker::CACHE_MAX_LIMIT_BYTES {
+            logger::warn(&format!(
+                "cache-max {} exceeds the recommended 10GB ceiling; the new builder will be created with this cap",
+                args.cache_max
+            ));
+        }
+    }
+
     let config_path = match &args.config {
         Some(p) => p.clone(),
         None => {
