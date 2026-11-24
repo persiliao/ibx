@@ -275,7 +275,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 |---|---|---|
 | `build`  | `load`, `l` | Build the image locally and load it into the Docker daemon |
 | `push`   | `p` | Build **and** push to a registry (multi-platform) |
-| `tar`    | `t` | Build and export the image to a `.tar` file |
+| `tar`    | `t` | Build and export the image to a `.tar` file (an OCI layout when the build covers several platforms) |
 | `test`   | `preview` | Preview every build output (build / push / tar) and `prune` as a dry run; nothing is built or pushed |
 | `run`    | — | Build locally then `docker run` it for a quick smoke test |
 | `pull`   | — | `docker pull` every locally known image |
@@ -677,6 +677,13 @@ docker buildx build \
 
 `--cache` adds `--cache-from`/`--cache-to type=local,...` and rotates the local
 cache directory after a successful build, exactly like the original helper.
+
+`ibx tar` exports `--output type=docker,dest=…`, the tarball `docker load` reads.
+A build that covers more than one platform cannot use that exporter — buildx
+refuses it for a manifest list — so `ibx tar` says so and writes `type=oci`
+instead: the same `.tar` as an OCI layout, imported with `podman load -i` or
+`ctr images import --all-platforms`. Pass a single `--platform` for the
+docker-loadable tarball.
 
 ---
 

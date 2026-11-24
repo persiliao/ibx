@@ -703,10 +703,11 @@ pub fn build_buildx_cmd(
     }
 
     if matches!(mode, BuildMode::Push | BuildMode::Tar) {
-        let plat = platform.ok_or_else(|| {
+        // Borrowed, not moved: the tar exporter below reads the platform too.
+        let plat = platform.as_deref().ok_or_else(|| {
             anyhow!("a target platform is required (use --platform or set IBX_IMAGE_PLATFORM)")
         })?;
-        cmd.arg("--platform").arg(&plat);
+        cmd.arg("--platform").arg(plat);
     } else if let Some(plat) = &platform {
         // Honor an explicit platform for local load builds too.
         cmd.arg("--platform").arg(plat);
@@ -751,7 +752,7 @@ pub fn build_buildx_cmd(
         }
         BuildMode::Tar => {
             cmd.arg("--output")
-                .arg(format!("type=docker,dest={}", tar_path.display()));
+                .arg(tar_output(platform.as_deref(), tar_path));
         }
     }
 
@@ -760,9 +761,43 @@ pub fn build_buildx_cmd(
     Ok((cmd, primary_ref, tag_refs))
 }
 
+/// Shown whenever a tar goes out as an OCI layout, by the real build and by the
+/// preview alike.
+const OCI_EXPORT_TIP: &str = "multi-platform tar: buildx has no docker exporter for a \
+    manifest list, so this is an OCI layout — `docker load` cannot read it, use \
+    `podman load -i` or `ctr images import --all-platforms`";
+
+/// The `--output` spec for a tar export.
+///
+/// `type=docker` is the `docker load`-able tarball, but buildx refuses it for a
+/// manifest list ("docker exporter does not support exporting manifest lists, use
+/// the oci exporter instead"), which was every `ibx tar` run against the
+/// multi-platform `IBX_IMAGE_PLATFORM` that `ibx init` writes. A multi-platform
+/// export therefore becomes an OCI layout: the same tar, different readers.
+fn tar_output(platform: Option<&str>, tar_path: &Path) -> String {
+    let exporter = match platform
+        .map(|p| p.split(',').filter(|s| !s.trim().is_empty()).count())
+        .unwrap_or(0)
+    {
+        0..=1 => "docker",
+        _ => "oci",
+    };
+    format!("type={},dest={}", exporter, tar_path.display())
+}
+
+/// Whether an assembled build exports through the OCI exporter, read back from
+/// the command itself so the explanation cannot disagree with what runs.
+fn exports_oci(cmd: &Command) -> bool {
+    cmd.get_args()
+        .any(|a| a.to_string_lossy().starts_with("type=oci,"))
+}
+
 /// Run a docker buildx build for the given mode. Returns the primary image ref.
 pub fn buildx_build(opts: &BuildOpts, mode: BuildMode, tar_path: &Path) -> Result<String> {
     let (mut cmd, primary_ref, tag_refs) = build_buildx_cmd(opts, mode, tar_path)?;
+    if exports_oci(&cmd) {
+        logger::tip(OCI_EXPORT_TIP);
+    }
 
     if opts.dry_run {
         logger::info("Dry run — the following command would be executed:");
@@ -822,6 +857,9 @@ pub fn preview_build(opts: &BuildOpts, default_tar: &Path) -> Result<()> {
             Ok((cmd, primary_ref, _tag_refs)) => {
                 logger::info(&format!("Would {}:", label));
                 println!("  {}", render_cmd(&cmd));
+                if exports_oci(&cmd) {
+                    logger::tip(OCI_EXPORT_TIP);
+                }
                 logger::tip(&format!("primary ref: {}", primary_ref));
                 println!();
             }
@@ -1081,6 +1119,29 @@ mod tests {
         assert!(tags_for_branch("topic", "main,main=").is_empty());
     }
 
+    /// `ibx tar` used to ask for the docker exporter even for a manifest list,
+    /// which buildx rejects before the build even starts.
+    #[test]
+    fn a_multi_platform_tar_exports_as_oci() {
+        let tar = std::path::Path::new("app.tar");
+        assert_eq!(
+            super::tar_output(None, tar),
+            "type=docker,dest=app.tar".to_string()
+        );
+        assert_eq!(
+            super::tar_output(Some("linux/amd64"), tar),
+            "type=docker,dest=app.tar".to_string()
+        );
+        // A trailing separator is not a second platform.
+        assert_eq!(
+            super::tar_output(Some("linux/amd64,"), tar),
+            "type=docker,dest=app.tar".to_string()
+        );
+        assert_eq!(
+            super::tar_output(Some("linux/amd64,linux/arm64"), tar),
+            "type=oci,dest=app.tar".to_string()
+        );
+    }
     #[test]
     fn separators_only_tags_resolve_to_none() {
         // `--tag ,` and `--tag ' '` are accepted by clap and filtered out as

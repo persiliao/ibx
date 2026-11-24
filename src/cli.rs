@@ -56,7 +56,8 @@ pub enum Commands {
     #[command(alias = "p")]
     Push(BuildArgs),
 
-    /// Export the image to a tar file (alias: t)
+    /// Export the image to a tar file, as an OCI layout when several platforms
+    /// are built (alias: t)
     #[command(alias = "t")]
     Tar(TarArgs),
 

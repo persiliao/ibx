@@ -262,7 +262,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 |---|---|---|
 | `build`  | `load`、`l` | 本地构建镜像并加载进 Docker daemon |
 | `push`   | `p` | 构建**并**推送到镜像仓库（多平台） |
-| `tar`    | `t` | 构建并导出为 `.tar` 文件 |
+| `tar`    | `t` | 构建并导出为 `.tar` 文件（覆盖多个平台时为 OCI layout） |
 | `test`   | `preview` | 以 dry-run 方式预览所有构建输出（build / push / tar）与 `prune`，不构建也不推送 |
 | `run`    | — | 本地构建后 `docker run` 一下，做冒烟测试 |
 | `pull`   | — | `docker pull` 所有本地已知的镜像 |
@@ -642,6 +642,12 @@ docker buildx build \
 
 `--cache` 会加上 `--cache-from`/`--cache-to type=local,...`，并在构建成功后轮转
 本地缓存目录，行为与最初的 shell 脚本一致。
+
+`ibx tar` 导出时使用 `--output type=docker,dest=…`，也就是 `docker load` 能读取的
+tar 包。但覆盖多个平台的构建不能用这个导出器——buildx 对 manifest list 直接拒绝——
+因此 `ibx tar` 会明确提示并改写为 `type=oci`：同样是 `.tar`，内容是 OCI layout，
+需用 `podman load -i` 或 `ctr images import --all-platforms` 导入。想要
+docker-loadable 的 tar 包，就只传一个 `--platform`。
 
 ---
 
