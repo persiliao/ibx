@@ -19,9 +19,11 @@ use std::path::Path;
 /// Name: `--name` overrides `IBX_IMAGE_NAME` (required). Registry: `--registry`
 /// overrides the first comma-separated `IBX_REGISTRY` entry (compose supports a
 /// single image host). Org: `--org` overrides `IBX_ORG`, joined between the
-/// registry and the name. Tag: `--tag` overrides; otherwise prefer `latest` when
-/// it appears in `IBX_IMAGE_TAG` (the common rolling-update case), else the first
-/// tag; falls back to `latest`.
+/// registry and the name. Tag: `--tag` overrides — blank counts as unset, the way
+/// the CPU and memory flags read them — otherwise prefer `latest` when it appears
+/// in `IBX_IMAGE_TAG` (the common rolling-update case), else its first tag. An
+/// unset `IBX_IMAGE_TAG` keeps the build's default of today's date, a blank one
+/// falls back to `latest`.
 fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
     let cfg = config::load_config();
     let app_name = match &args.name {
@@ -51,8 +53,8 @@ fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
         None => cfg.get_owned("IBX_ORG").map(|s| s.trim().to_string()),
     };
 
-    let tag = match &args.tag {
-        Some(t) => t.trim().to_string(),
+    let tag = match args.tag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => t.to_string(),
         None => {
             let tags_raw = cfg
                 .get_owned("IBX_IMAGE_TAG")
@@ -269,6 +271,11 @@ fn write_compose(args: &ComposeArgs) -> Result<()> {
                  (add it to your .ibx config or pass --name)"
             )
         })?;
+    // The name doubles as the YAML service key, so a blank one writes a compose
+    // file that no longer parses (`  :`).
+    if name.trim().is_empty() {
+        bail!("compose service name is empty (set IBX_IMAGE_NAME or pass --name)");
+    }
     let image_ref = resolve_image_ref(args)?;
     let ports = resolve_list(args, ListFlag::Ports);
     let volumes = resolve_list(args, ListFlag::Volumes);
