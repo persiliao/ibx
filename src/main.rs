@@ -60,9 +60,16 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Pull) => commands::pull(),
         Some(Commands::Clean) => commands::clean(),
         Some(Commands::Prune(args)) => commands::prune(&args),
-        Some(Commands::Builder(cmd)) => match cmd.command {
-            Some(cli::BuilderSubcommand::Rebuild(args)) => commands::rebuild(&args),
-            Some(cli::BuilderSubcommand::Create(args)) => commands::builder(&args),
+        // Options written before the subcommand are inherited by it, so
+        // `ibx builder --cache-max 8GB rebuild` behaves like the same command
+        // with the option after the subcommand.
+        Some(Commands::Builder(cmd)) => match &cmd.command {
+            Some(cli::BuilderSubcommand::Rebuild(args)) => {
+                commands::rebuild(&args.merged_with(&cmd.args))
+            }
+            Some(cli::BuilderSubcommand::Create(args)) => {
+                commands::builder(&args.merged_with(&cmd.args))
+            }
             None => commands::builder(&cmd.args),
         },
         Some(Commands::Inspect) => commands::inspect(),
@@ -74,10 +81,10 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Doctor) => commands::doctor(None, None),
         Some(Commands::Config(cmd)) => commands::config(&cmd),
         Some(Commands::Completions(args)) => commands::completions(&args),
-        Some(Commands::Compose(cmd)) => match cmd.command {
-            Some(cli::ComposeSubcommand::Init(args)) => compose::init(&args),
-            Some(cli::ComposeSubcommand::Up(args)) => compose::up(&args),
-            Some(cli::ComposeSubcommand::Down(args)) => compose::down(&args),
+        Some(Commands::Compose(cmd)) => match &cmd.command {
+            Some(cli::ComposeSubcommand::Init(args)) => compose::init(&args.merged_with(&cmd.args)),
+            Some(cli::ComposeSubcommand::Up(args)) => compose::up(&args.merged_with(&cmd.args)),
+            Some(cli::ComposeSubcommand::Down(args)) => compose::down(&args.merged_with(&cmd.args)),
             None => compose::up(&cmd.args),
         },
         None => {

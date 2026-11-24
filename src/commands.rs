@@ -503,7 +503,9 @@ fn is_root() -> bool {
 pub fn config(cmd: &ConfigCmd) -> Result<()> {
     match &cmd.command {
         Some(ConfigSubcommand::User) => config_user(),
-        Some(ConfigSubcommand::Daemon(args)) => config_daemon(args),
+        // The daemon flags may also be written before the subcommand
+        // (`ibx config --registry-mirror m daemon`), so inherit those.
+        Some(ConfigSubcommand::Daemon(args)) => config_daemon(&args.merged_with(&cmd.daemon)),
         Some(ConfigSubcommand::All) | None => config_all(&cmd.daemon),
     }
 }
