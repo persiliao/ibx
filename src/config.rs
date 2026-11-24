@@ -147,10 +147,14 @@ fn parse_env_lines(content: &str) -> HashMap<String, String> {
                 continue;
             }
             let mut val = v.trim();
-            if (val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\''))
+            // Strip one layer of matching quotes. A lone quote is both the first
+            // and the last character of the value, so a pair takes two of them:
+            // without the length check `KEY="` sliced past the end and panicked.
+            if val.len() > 1
+                && ((val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\'')))
             {
-                val = &val[1..val.len().saturating_sub(1)];
+                val = &val[1..val.len() - 1];
             }
             vars.insert(key.to_string(), val.to_string());
         }
@@ -181,11 +185,18 @@ mod tests {
 
     #[test]
     fn parser_basics() {
-        let vars = parse_env_lines("# comment\n\nexport A=1\nB=\"2\"\nC='3'\nD=a, b\nnot_a_pair\n");
+        let vars = parse_env_lines(
+            "# comment\n\nexport A=1\nB=\"2\"\nC='3'\nD=a, b\nnot_a_pair\nE=\"\nF='\nG=\"\"\n",
+        );
         assert_eq!(vars["A"], "1");
         assert_eq!(vars["B"], "2");
         assert_eq!(vars["C"], "3");
         assert_eq!(vars["D"], "a, b");
-        assert_eq!(vars.len(), 4);
+        // An unterminated quote stays part of the value.
+        assert_eq!(vars["E"], "\"");
+        assert_eq!(vars["F"], "'");
+        // An empty pair of quotes stays empty.
+        assert_eq!(vars["G"], "");
+        assert_eq!(vars.len(), 7);
     }
 }
