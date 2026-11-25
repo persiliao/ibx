@@ -205,7 +205,7 @@ pub fn run(args: &RunArgs) -> Result<()> {
     let opts = to_opts(&args.build);
     let image = docker::buildx_build(&opts, docker::BuildMode::Load, Path::new(""))?;
     if opts.dry_run {
-        return Ok(());
+        return docker::preview_run(&image, &args.args);
     }
     docker::docker_run(&image, &args.args)
 }

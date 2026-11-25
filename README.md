@@ -277,7 +277,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `push`   | `p` | Build **and** push to a registry (multi-platform) |
 | `tar`    | `t` | Build and export the image to a `.tar` file (an OCI layout when the build covers several platforms) |
 | `test`   | `preview` | Preview every build output (build / push / tar) and `prune` as a dry run; nothing is built or pushed |
-| `run`    | — | Build locally then `docker run` it for a quick smoke test |
+| `run`    | — | Build locally then `docker run` it for a quick smoke test; the args after `--` are handed to `docker run` ahead of the image name, so they configure the container |
 | `pull`   | — | `docker pull` every locally known image |
 | `clean`  | — | Remove dangling images |
 | `prune`  | — | Prune the buildx build cache (`docker buildx prune`) |
@@ -393,7 +393,7 @@ ibx test --name my-svc --max-used-space 10gb --min-free-space 15gb
 ### Utility subcommands
 
 ```bash
-ibx run --name my-svc -- --env FOO=bar        # build, then `docker run --rm ... --env FOO=bar`
+ibx run --name my-svc -- --env FOO=bar        # build, then `docker run --rm --env FOO=bar my-svc:<tag>`
 ibx test --name my-svc --platform linux/amd64  # preview build/push/tar commands without building
 ibx prune --all --force                        # reclaim buildx cache disk
 ibx prune --max-used-space 10gb -f             # prune until cache usage <= 10GB (LRU eviction overage)

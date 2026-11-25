@@ -264,7 +264,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `push`   | `p` | 构建**并**推送到镜像仓库（多平台） |
 | `tar`    | `t` | 构建并导出为 `.tar` 文件（覆盖多个平台时为 OCI layout） |
 | `test`   | `preview` | 以 dry-run 方式预览所有构建输出（build / push / tar）与 `prune`，不构建也不推送 |
-| `run`    | — | 本地构建后 `docker run` 一下，做冒烟测试 |
+| `run`    | — | 本地构建后 `docker run` 一下，做冒烟测试；`--` 之后的参数会放在镜像名之前交给 `docker run`，用于配置容器 |
 | `pull`   | — | `docker pull` 所有本地已知的镜像 |
 | `clean`  | — | 清理悬空镜像 |
 | `prune`  | — | 清理 buildx 构建缓存（`docker buildx prune`） |
@@ -377,7 +377,7 @@ ibx test --name my-svc --max-used-space 10gb --min-free-space 15gb
 ### 工具型子命令
 
 ```bash
-ibx run --name my-svc -- --env FOO=bar        # 构建后执行 `docker run --rm ... --env FOO=bar`
+ibx run --name my-svc -- --env FOO=bar        # 构建后执行 `docker run --rm --env FOO=bar my-svc:<tag>`
 ibx test --name my-svc --platform linux/amd64  # 预览 build/push/tar 命令，不实际构建
 ibx prune --all --force                        # 回收 buildx 缓存占用的磁盘
 ibx prune --max-used-space 10gb -f             # 清理直到缓存用量 <= 10GB（LRU 淘汰超出部分）

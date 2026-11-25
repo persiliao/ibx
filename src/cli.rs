@@ -261,7 +261,8 @@ pub struct RunArgs {
     #[command(flatten)]
     pub build: BuildArgs,
 
-    /// Arguments passed through to `docker run` (after `--`)
+    /// Arguments passed through to `docker run` (after `--`); they are placed
+    /// before the image name, so `docker run` reads them as its own options
     #[arg(last = true)]
     pub args: Vec<String>,
 }

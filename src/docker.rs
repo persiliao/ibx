@@ -905,15 +905,34 @@ fn shell_arg(arg: &str) -> String {
     }
 }
 
-/// `docker run --rm <image> [args...]`
-pub fn docker_run(image: &str, args: &[String]) -> Result<()> {
+/// Assemble `docker run --rm [args...] <image>`.
+///
+/// The pass-through args go before the image name because that is where
+/// `docker run` reads its own options: everything after the image becomes the
+/// command of the container, so an `--env` rendered there is an executable
+/// docker cannot find.
+fn run_cmd(image: &str, args: &[String]) -> Command {
     let mut cmd = Command::new("docker");
-    cmd.arg("run").arg("--rm").arg(image).args(args);
+    cmd.arg("run").arg("--rm").args(args).arg(image);
+    cmd
+}
+
+/// `docker run --rm [args...] <image>`
+pub fn docker_run(image: &str, args: &[String]) -> Result<()> {
+    let mut cmd = run_cmd(image, args);
     logger::info(&format!("Running: {}", render_cmd(&cmd)));
     let status = cmd.status().context("failed to spawn `docker run`")?;
     if !status.success() {
         bail!("docker run exited with status: {}", status);
     }
+    Ok(())
+}
+
+/// Preview the `docker run` command `ibx run` executes after the build, so a
+/// dry run also shows the args passed after `--`.
+pub fn preview_run(image: &str, args: &[String]) -> Result<()> {
+    logger::info("Dry run — the built image would then be run as:");
+    println!("{}", render_cmd(&run_cmd(image, args)));
     Ok(())
 }
 
@@ -1182,6 +1201,28 @@ mod tests {
             "docker buildx build -t svc:latest --platform linux/amd64,linux/arm64 \
              --build-arg 'GREETING=hello world' --label ci.job=nightly \
              --secret 'id=token,src=secrets/*.env' --build-arg 'MSG=it'\\''s here'"
+        );
+    }
+
+    /// What follows `ibx run --` configures the container, so it has to reach
+    /// `docker run` before the image name: after it those same arguments are
+    /// the command to execute, which is how `-- --env FOO=bar` ended up as
+    /// `exec: "--env": executable file not found`.
+    #[test]
+    fn run_options_precede_the_image() {
+        let args = [
+            "-p".to_string(),
+            "8080:80".to_string(),
+            "--env".to_string(),
+            "FOO=a b".to_string(),
+        ];
+        assert_eq!(
+            super::render_cmd(&super::run_cmd("svc:1", &args)),
+            "docker run --rm -p 8080:80 --env 'FOO=a b' svc:1"
+        );
+        assert_eq!(
+            super::render_cmd(&super::run_cmd("svc:1", &[])),
+            "docker run --rm svc:1"
         );
     }
 
