@@ -4,8 +4,8 @@
 //! the original shell helper.
 
 use crate::cli::{
-    BakeArgs, BuildArgs, BuilderArgs, Cli, CompletionsArgs, ConfigCmd, ConfigSubcommand, DaemonArgs,
-    InitArgs, PromoteArgs, PruneArgs, RunArgs, ScanArgs, TarArgs, TestArgs,
+    BakeArgs, BuildArgs, BuilderArgs, Cli, CompletionsArgs, ConfigCmd, ConfigSubcommand,
+    DaemonArgs, InitArgs, PromoteArgs, PruneArgs, RunArgs, ScanArgs, TarArgs, TestArgs,
 };
 use crate::config;
 use crate::docker;
@@ -69,15 +69,14 @@ fn to_opts(a: &BuildArgs) -> docker::BuildOpts {
     }
 }
 
-/// Verify the Docker / buildx environment. Returns `Err` when any check fails.
+/// Verify the Docker / buildx environment and report the parameters the next
+/// build will actually run with. Returns `Err` when any check fails.
 ///
-/// `image_name` is the name supplied via `--name` (if any); when present it
-/// satisfies the image-name requirement so a config file is not mandatory.
-///
-/// `image_tag` is the tag supplied via `--tag` (if any). When present it is
-/// reported as the target tag and takes precedence over the `IBX_IMAGE_TAG`
-/// config value — matching the actual build resolution.
-pub fn doctor(image_name: Option<&str>, image_tag: Option<&str>) -> Result<()> {
+/// `args` and `mode` are the pending build's options when this runs as the
+/// pre-flight of `build`/`push`/`tar`/`run`/`test`, so a `--flag` shows up as
+/// what it changes; plain `ibx doctor` passes `None` and reports the config
+/// file plus the defaults a build would fall back to.
+pub fn doctor(args: Option<&BuildArgs>, mode: docker::BuildMode) -> Result<()> {
     logger::info("Checking Docker environment...");
 
     let mut ok = true;
@@ -98,58 +97,22 @@ pub fn doctor(image_name: Option<&str>, image_tag: Option<&str>) -> Result<()> {
 
     let cfg = config::load_config();
     match &cfg.path {
-        Some(path) => logger::success(&format!(
-            "Config file found: {}",
-            display_config_path(path)
-        )),
+        Some(path) => logger::success(&format!("Config file found: {}", display_config_path(path))),
         None => {
             logger::warn("Config file not found");
             logger::warning("Run 'ibx init' to create one");
         }
     }
 
-    // Print every parameter currently loaded from the .ibx file so the user can
-    // verify exactly what `ibx` will use. Ordered by config priority
-    // (registry -> org -> image name -> tag -> platform), with any other
-    // parameters following in alphabetical order for stable, scannable output.
-    if cfg.path.is_some() {
-        if cfg.vars.is_empty() {
-            logger::info("Config file contains no parameters");
-        } else {
-            logger::info(&format!("Config parameters ({}):", cfg.vars.len()));
-            let priority = [
-                "IBX_REGISTRY",
-                "IBX_ORG",
-                "IBX_IMAGE_NAME",
-                "IBX_IMAGE_TAG",
-                "IBX_IMAGE_PLATFORM",
-            ];
-            let mut keys: Vec<&String> = cfg.vars.keys().collect();
-            keys.sort_by(|a, b| {
-                let pa = priority.iter().position(|p| p == a);
-                let pb = priority.iter().position(|p| p == b);
-                match (pa, pb) {
-                    (Some(x), Some(y)) => x.cmp(&y),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => a.cmp(b),
-                }
-            });
-            for k in keys {
-                logger::info(&format!("  {} = {}", k, cfg.vars[k]));
-            }
-        }
-    }
+    // Resolved by the very function that assembles `docker buildx build`, so
+    // the table below is the build, not a re-reading of the config file.
+    let opts = args.map(to_opts).unwrap_or_default();
+    let resolved = docker::resolve(&opts, mode);
+    print_effective_params(&resolved, cfg);
 
-    let mut missing: Vec<&str> = Vec::new();
-    if image_name.is_none() && cfg.get("IBX_IMAGE_NAME").is_none() {
-        missing.push("IBX_IMAGE_NAME");
-    }
-    if !missing.is_empty() {
+    if resolved.name.value.is_none() {
         logger::error("Missing configuration:");
-        for var in &missing {
-            logger::error(&format!("  - {}", var));
-        }
+        logger::error("  - IBX_IMAGE_NAME");
         ok = false;
     }
 
@@ -157,19 +120,178 @@ pub fn doctor(image_name: Option<&str>, image_tag: Option<&str>) -> Result<()> {
 
     if ok {
         logger::success("All checks passed!");
-        let name = image_name
-            .map(str::to_string)
-            .or_else(|| cfg.get_owned("IBX_IMAGE_NAME"))
-            .unwrap_or_default();
-        let tag = image_tag
-            .map(str::to_string)
-            .or_else(|| cfg.get_owned("IBX_IMAGE_TAG"))
-            .unwrap_or_else(|| "<auto>".to_string());
-        logger::info(&format!("Target image: {}:{}", name, tag));
+        print_refs(&resolved);
         Ok(())
     } else {
         logger::error("Some checks failed. Please review the issues above.");
         Err(anyhow!("environment checks failed"))
+    }
+}
+
+/// One line of the parameter table: the config key, what the config file sets,
+/// what the build will really use, and which layer decided.
+struct ParamRow<'a> {
+    key: &'a str,
+    /// Value written in the config file; `None` when the file leaves it out.
+    file: Option<&'a str>,
+    /// Value handed to `docker buildx`; `None` when nothing supplies one.
+    value: Option<&'a str>,
+    /// The layer `value` came from.
+    source: &'a str,
+}
+
+/// View a resolved list as one cell, `None` when the list is empty so the table
+/// shows a placeholder instead of a blank.
+fn present(list: &str) -> Option<&str> {
+    (!list.is_empty()).then_some(list)
+}
+
+/// Shown in a column when neither the config file nor a flag supplies a value.
+const UNSET: &str = "\u{2014}";
+
+/// Longest value shown in a column, so one stray long value cannot wrap the
+/// table and destroy the comparison.
+const MAX_CELL: usize = 40;
+
+/// Render `rows` as aligned `config` and `effective` columns.
+///
+/// A row whose effective value is not the file's own value is prefixed with `*`
+/// and its value emphasized. The marker carries the meaning on its own, so the
+/// difference is still visible when the output is piped and colors are off.
+fn render_param_table(rows: &[ParamRow]) -> String {
+    let clipped = |v: &str| match v.char_indices().nth(MAX_CELL) {
+        Some((idx, _)) => format!("{}\u{2026}", &v[..idx]),
+        None => v.to_string(),
+    };
+    let cell = |v: Option<&str>| v.map_or_else(|| UNSET.to_string(), clipped);
+    let width = |cells: &[String], heading: &str| {
+        cells
+            .iter()
+            .map(|c| c.chars().count())
+            .chain([heading.chars().count()])
+            .max()
+            .unwrap_or(0)
+    };
+
+    let keys: Vec<String> = rows.iter().map(|r| r.key.to_string()).collect();
+    let files: Vec<String> = rows.iter().map(|r| cell(r.file)).collect();
+    let values: Vec<String> = rows.iter().map(|r| cell(r.value)).collect();
+    let (kw, fw, vw) = (
+        width(&keys, "parameter"),
+        width(&files, "config"),
+        width(&values, "effective"),
+    );
+
+    let mut out = logger::dim(&format!(
+        "  {:<kw$}  {:<fw$}  {:<vw$}  source",
+        "parameter",
+        "config",
+        "effective",
+        kw = kw,
+        fw = fw,
+        vw = vw
+    ));
+    out.push('\n');
+
+    for (i, row) in rows.iter().enumerate() {
+        let overridden = row.file != row.value;
+        let mut line = String::from(if overridden { "* " } else { "  " });
+        line.push_str(&format!(
+            "{:<kw$}  {:<fw$}  ",
+            keys[i],
+            files[i],
+            kw = kw,
+            fw = fw
+        ));
+        let value = format!("{:<vw$}", values[i], vw = vw);
+        line.push_str(&if overridden {
+            logger::emphasize(&value)
+        } else {
+            value
+        });
+        line.push_str("  ");
+        line.push_str(&logger::dim(row.source));
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Print the parameter table: for every key the config file can feed into a
+/// build, the value written in the file next to the value the build will use
+/// once CLI flags, the branch mapping, and the ibx defaults have had their say.
+fn print_effective_params(resolved: &docker::ResolvedBuild, cfg: &config::Config) {
+    let joined_registries = resolved.registries.value.join(",");
+    let joined_tags = resolved.tags.value.join(",");
+
+    let rows = [
+        ParamRow {
+            key: "IBX_IMAGE_NAME",
+            file: cfg.get("IBX_IMAGE_NAME").map(String::as_str),
+            value: resolved.name.value.as_deref(),
+            source: &resolved.name.source,
+        },
+        ParamRow {
+            key: "IBX_REGISTRY",
+            file: cfg.get("IBX_REGISTRY").map(String::as_str),
+            value: present(&joined_registries),
+            source: &resolved.registries.source,
+        },
+        ParamRow {
+            key: "IBX_ORG",
+            file: cfg.get("IBX_ORG").map(String::as_str),
+            value: resolved.org.value.as_deref(),
+            source: &resolved.org.source,
+        },
+        ParamRow {
+            key: "IBX_IMAGE_TAG",
+            file: cfg.get("IBX_IMAGE_TAG").map(String::as_str),
+            value: present(&joined_tags),
+            source: &resolved.tags.source,
+        },
+        ParamRow {
+            key: "IBX_IMAGE_PLATFORM",
+            file: cfg.get("IBX_IMAGE_PLATFORM").map(String::as_str),
+            value: resolved.platform.value.as_deref(),
+            source: &resolved.platform.source,
+        },
+    ];
+
+    logger::info("Effective parameters:");
+    print!("{}", render_param_table(&rows));
+
+    // Keys the build never reads — `IBX_COMPOSE_*`, a stale key, a typo — stay
+    // on screen so the file's contents are fully accounted for. The branch
+    // mapping is not one of them: it is the origin of the tag row above.
+    let mut unused: Vec<&str> = cfg
+        .vars
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !rows.iter().any(|r| r.key == *k) && *k != docker::BRANCH_TAG_KEY)
+        .collect();
+    unused.sort_unstable();
+    if !unused.is_empty() {
+        logger::tip(&format!("Not used by the build: {}", unused.join(", ")));
+    }
+}
+
+/// Print the image references the build produces, capped because registries ×
+/// tags grows multiplicatively.
+fn print_refs(resolved: &docker::ResolvedBuild) {
+    const MAX_LISTED: usize = 8;
+    let total = resolved.refs.len();
+    if total == 0 {
+        return;
+    }
+    logger::info(&format!(
+        "Target image{}:",
+        if total == 1 { "" } else { "s" }
+    ));
+    for reference in resolved.refs.iter().take(MAX_LISTED) {
+        println!("  {}", reference);
+    }
+    if total > MAX_LISTED {
+        println!("  \u{2026} and {} more", total - MAX_LISTED);
     }
 }
 
@@ -204,7 +326,7 @@ pub fn run(args: &RunArgs) -> Result<()> {
     let opts = to_opts(&args.build);
     let image = docker::buildx_build(&opts, docker::BuildMode::Load, Path::new(""))?;
     if opts.dry_run {
-        return Ok(());
+        return docker::preview_run(&image, &args.args);
     }
     docker::docker_run(&image, &args.args)
 }
@@ -311,16 +433,6 @@ pub fn builder(args: &BuilderArgs) -> Result<()> {
 /// GC / cache-limit config. Useful for applying new cache caps, which only
 /// take effect at creation time. Alias: `ibx rb`.
 pub fn rebuild(args: &BuilderArgs) -> Result<()> {
-    // Warn when the requested cache cap exceeds the recommended 10GB ceiling.
-    if let Some(bytes) = docker::parse_size_bytes(&args.cache_max) {
-        if bytes > docker::CACHE_MAX_LIMIT_BYTES {
-            logger::warn(&format!(
-                "cache-max {} exceeds the recommended 10GB ceiling; the new builder will be created with this cap",
-                args.cache_max
-            ));
-        }
-    }
-
     if docker::builder_exists(&args.name) {
         logger::info(&format!("Removing existing builder '{}'...", args.name));
         docker::remove_builder(&args.name)?;
@@ -336,6 +448,17 @@ pub fn rebuild(args: &BuilderArgs) -> Result<()> {
 /// Generate the buildkitd.toml (unless --config is supplied) and create the
 /// builder with GC / cache-limit config. Shared by `builder` and `rebuild`.
 fn create_builder_with_config(args: &BuilderArgs) -> Result<()> {
+    // The cap is baked into the generated buildkitd.toml, so say so on every
+    // creation path — `--cache-max` advertises the warning, not just `rebuild`.
+    if let Some(bytes) = docker::parse_size_bytes(&args.cache_max) {
+        if bytes > docker::CACHE_MAX_LIMIT_BYTES {
+            logger::warn(&format!(
+                "cache-max {} exceeds the recommended 10GB ceiling; the new builder will be created with this cap",
+                args.cache_max
+            ));
+        }
+    }
+
     let config_path = match &args.config {
         Some(p) => p.clone(),
         None => {
@@ -384,6 +507,60 @@ fn create_builder_with_config(args: &BuilderArgs) -> Result<()> {
     Ok(())
 }
 
+/// The `.ibx` file written by `ibx init`. `name` is the image/repository name
+/// and `stamp` the generation timestamp, both already formatted.
+///
+/// Only the keys ibx needs to do anything are emitted active. Everything else
+/// ships as a commented example: an active placeholder (a registry host, an
+/// org, a compose port map) would silently change what builds, pushes or
+/// `docker compose` do, so those stay the user's decision.
+pub(crate) fn init_template(name: &str, stamp: &str) -> String {
+    format!(
+        concat!(
+            "# Docker buildx configuration\n",
+            "# Generated by ibx init at {}\n",
+            "# Image reference = [IBX_REGISTRY/][IBX_ORG/]IBX_IMAGE_NAME:IBX_IMAGE_TAG\n",
+            "\n",
+            "# --- image ---------------------------------------------------------------\n",
+            "# Image / repository name (required).\n",
+            "IBX_IMAGE_NAME={}\n",
+            "\n",
+            "# --- registry ------------------------------------------------------------\n",
+            "# Registry host, e.g. docker.io or ghcr.io. CLI --registry overrides this;\n",
+            "# comma-separated values push to several registries at once. Leave it commented\n",
+            "# out to build/pull from the local Docker daemon only.\n",
+            "# IBX_REGISTRY=docker.io\n",
+            "# Organization / namespace under the registry, e.g. myuser or myteam.\n",
+            "# CLI --org overrides this; only meaningful when a registry is set.\n",
+            "# IBX_ORG=myuser\n",
+            "\n",
+            "# --- tags ----------------------------------------------------------------\n",
+            "# Default tag(s). CLI --tag overrides this; comma-separated values build several\n",
+            "# tags at once (e.g. 1,2,3). Left unset, ibx tags with today's date (YYYYMMDD).\n",
+            "IBX_IMAGE_TAG=latest\n",
+            "# Tags by git branch, git-flow style: comma-separated <pattern>=<tag> entries\n",
+            "# matched against the current branch, where `*` matches any run of characters.\n",
+            "# The most specific match wins and replaces IBX_IMAGE_TAG above; --tag still wins.\n",
+            "# IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,release/*=rc,feature/*=preview,*=snapshot\n",
+            "\n",
+            "# --- platforms -----------------------------------------------------------\n",
+            "# Target platform(s) for `ibx push` / `ibx tar`, comma-separated. Ignored by\n",
+            "# `ibx build`, which uses the host's native architecture unless --platform is set.\n",
+            "IBX_IMAGE_PLATFORM=linux/amd64,linux/arm64\n",
+            "\n",
+            "# --- compose (only read by `ibx compose init`) ----------------------------\n",
+            "# Ports, volumes and env files are comma-separated; CPU and memory become\n",
+            "# deploy.resources.limits (defaults: 1.0 CPU, 512m memory).\n",
+            "# IBX_COMPOSE_PORTS=8080:80,9090:90\n",
+            "# IBX_COMPOSE_VOLUMES=./data:/app/data\n",
+            "# IBX_COMPOSE_ENV_FILE=.env\n",
+            "# IBX_COMPOSE_CPU=1.0\n",
+            "# IBX_COMPOSE_MEMORY=512m\n"
+        ),
+        stamp, name
+    )
+}
+
 pub fn init(args: &InitArgs) -> Result<()> {
     let target_dir = args
         .dir
@@ -409,37 +586,14 @@ pub fn init(args: &InitArgs) -> Result<()> {
         }
     }
 
+    let name = match &args.name {
+        // Inside a git repo the repository directory is a far better starting
+        // point than the generic `app`.
+        Some(raw) => raw.clone(),
+        None => docker::git_repo_name().unwrap_or_else(|| "app".to_string()),
+    };
     let stamp = crate::clock::local_datetime();
-    // `IBX_REGISTRY` is emitted commented-out: there is no safe universal
-    // default for a registry prefix, and leaving it active would silently
-    // re-point every build/push at the placeholder namespace.
-    let content = format!(
-        concat!(
-            "# Docker buildx configuration\n",
-            "# Generated by ibx init at {}\n",
-            "# Image reference = [IBX_REGISTRY/][IBX_ORG/]IBX_IMAGE_NAME:IBX_IMAGE_TAG\n",
-            "\n",
-            "# Registry host, e.g. docker.io or ghcr.io. CLI --registry overrides this;\n",
-            "# comma-separated values push to multiple registries at once. Leave empty\n",
-            "# to build/pull from the local Docker daemon only.\n",
-            "# IBX_REGISTRY=docker.io\n",
-            "\n",
-            "# Organization / namespace under the registry, e.g. myuser or myteam.\n",
-            "# CLI --org overrides this; only meaningful when a registry is set.\n",
-            "# IBX_ORG=myuser\n",
-            "\n",
-            "# Image / repository name (required).\n",
-            "IBX_IMAGE_NAME={}\n",
-            "\n",
-            "# Image tag. Defaults to latest; CLI --tag overrides this.\n",
-            "IBX_IMAGE_TAG=latest\n",
-            "\n",
-            "# Target platform(s), comma-separated, e.g. linux/amd64,linux/arm64.\n",
-            "# Ignored by `ibx build` (which uses the host's native arch).\n",
-            "IBX_IMAGE_PLATFORM=linux/amd64,linux/arm64\n"
-        ),
-        stamp, args.name
-    );
+    let content = init_template(&name, &stamp);
 
     std::fs::write(&config_file, content)
         .with_context(|| format!("failed to write {}", config_file.display()))?;
@@ -470,7 +624,9 @@ fn is_root() -> bool {
 pub fn config(cmd: &ConfigCmd) -> Result<()> {
     match &cmd.command {
         Some(ConfigSubcommand::User) => config_user(),
-        Some(ConfigSubcommand::Daemon(args)) => config_daemon(args),
+        // The daemon flags may also be written before the subcommand
+        // (`ibx config --registry-mirror m daemon`), so inherit those.
+        Some(ConfigSubcommand::Daemon(args)) => config_daemon(&args.merged_with(&cmd.daemon)),
         Some(ConfigSubcommand::All) | None => config_all(&cmd.daemon),
     }
 }
@@ -486,6 +642,21 @@ pub fn config_all(args: &DaemonArgs) -> Result<()> {
     Ok(())
 }
 
+/// The account `ibx config user` adds to the `docker` group.
+///
+/// The command needs root, so it is normally run through `sudo`, where
+/// `$SUDO_USER` is the human who actually lacks the group and `$USER` may well be
+/// `root` (`su -`, `sudo -i`) — adding root would change nothing for them.
+fn docker_group_user(sudo_user: Option<&str>, user: Option<&str>) -> String {
+    [sudo_user, user]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .unwrap_or("root")
+        .to_string()
+}
+
 /// Add the current user to the `docker` group so Docker can run without sudo.
 /// Linux only; requires root.
 pub fn config_user() -> Result<()> {
@@ -496,7 +667,10 @@ pub fn config_user() -> Result<()> {
         bail!("root privileges required (run `ibx config user` with sudo)");
     }
 
-    let user = std::env::var("USER").unwrap_or_else(|_| "root".to_string());
+    let user = docker_group_user(
+        std::env::var("SUDO_USER").ok().as_deref(),
+        std::env::var("USER").ok().as_deref(),
+    );
 
     let group_exists = std::process::Command::new("getent")
         .args(["group", "docker"])
@@ -549,12 +723,9 @@ enum DaemonTarget {
 
 /// Resolve the daemon configuration target for the current OS, or error on
 /// unsupported platforms. `config user` stays Linux-only; `config daemon`
-/// supports every common desktop/server OS.
+/// covers every platform ibx ships for (Linux, macOS and Windows).
 fn daemon_target() -> Result<DaemonTarget> {
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .or_else(|_| std::env::var("USERPROFILE").map(PathBuf::from))
-        .context("could not determine the user home directory")?;
+    let home = config::home_dir().context("could not determine the user home directory")?;
     match std::env::consts::OS {
         "linux" => Ok(DaemonTarget::DirectFile(PathBuf::from(
             "/etc/docker/daemon.json",
@@ -566,7 +737,9 @@ fn daemon_target() -> Result<DaemonTarget> {
             let appdata = std::env::var("APPDATA")
                 .map(PathBuf::from)
                 .context("APPDATA is not set; cannot locate Docker Desktop settings")?;
-            Ok(DaemonTarget::DesktopSettings(appdata.join("Docker/settings.json")))
+            Ok(DaemonTarget::DesktopSettings(
+                appdata.join("Docker/settings.json"),
+            ))
         }
         other => bail!("`ibx config daemon` is not supported on {other}"),
     }
@@ -586,8 +759,8 @@ fn read_json_value(path: &Path) -> Result<serde_json::Value> {
 /// macOS, and Windows; the config location is auto-detected per platform:
 /// native Linux Docker uses `/etc/docker/daemon.json` (root required), while
 /// macOS / Windows Docker Desktop stores it inside `settings.json` under the
-/// `dockerDaemonConfig` key. Only the requested keys are set; everything else
-/// in the existing config is preserved.
+/// `dockerDaemonConfig` key. Only the requested keys are set; everything else in the existing config
+/// is preserved.
 pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
     // Nothing requested: don't touch the config.
     if args.registry_mirror.is_empty()
@@ -637,8 +810,10 @@ pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
                 );
             }
             let settings = read_json_value(path)?;
-            let was_string =
-                matches!(settings.get("dockerDaemonConfig"), Some(serde_json::Value::String(_)));
+            let was_string = matches!(
+                settings.get("dockerDaemonConfig"),
+                Some(serde_json::Value::String(_))
+            );
             cfg = match settings.get("dockerDaemonConfig") {
                 Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
                     serde_json::from_str(s).with_context(|| {
@@ -688,8 +863,8 @@ pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
         cfg["exec-opts"] = serde_json::json!([format!("native.cgroupdriver={}", v)]);
     }
 
-    let pretty = serde_json::to_string_pretty(&cfg)
-        .context("failed to serialize daemon configuration")?;
+    let pretty =
+        serde_json::to_string_pretty(&cfg).context("failed to serialize daemon configuration")?;
 
     // Write back to the platform-correct location.
     match &target {
@@ -716,7 +891,10 @@ pub fn config_daemon(args: &DaemonArgs) -> Result<()> {
                 .context("failed to serialize Docker Desktop settings")?;
             std::fs::write(path, out)
                 .with_context(|| format!("failed to write {}", path.display()))?;
-            logger::success(&format!("Updated Docker Desktop config at {}", path.display()));
+            logger::success(&format!(
+                "Updated Docker Desktop config at {}",
+                path.display()
+            ));
             logger::tip("Restart Docker Desktop to apply the new daemon configuration");
         }
     }
@@ -736,7 +914,7 @@ pub fn completions(args: &CompletionsArgs) -> Result<()> {
     // slot), then drop `completions`.
     let subcommands: Vec<ClapCommand> = full
         .get_subcommands_mut()
-        .map(|s| std::mem::take(s))
+        .map(std::mem::take)
         .filter(|s| s.get_name() != "completions")
         .collect();
     // Carry the root-level (global) args forward so flag completion still works.
@@ -762,9 +940,7 @@ pub fn completions(args: &CompletionsArgs) -> Result<()> {
     }
 
     // Determine the install destination per shell + OS.
-    let home = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let home = config::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let (dir, filename) = completion_install_path(shell, &home)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
     let dest = dir.join(&filename);
@@ -888,4 +1064,113 @@ fn ensure_zsh_fpath(home: &Path) -> Result<()> {
         .with_context(|| format!("failed to update {}", rc.display()))?;
     logger::info(&format!("Prepended completion fpath to {}", rc.display()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{docker_group_user, render_param_table, ParamRow, UNSET};
+
+    /// `ibx config user` runs as root, so the account that needs the group comes
+    /// from sudo's environment rather than from `$USER`.
+    #[test]
+    fn the_sudoing_user_gets_the_docker_group() {
+        assert_eq!(
+            docker_group_user(Some("dev"), Some("root")),
+            "dev".to_string()
+        );
+        // Run as root without sudo: the account in hand is the only candidate.
+        assert_eq!(docker_group_user(None, Some("dev")), "dev".to_string());
+        // Neither is usable (minimal service environments).
+        assert_eq!(docker_group_user(Some("  "), Some("")), "root".to_string());
+    }
+
+    /// Strip the SGR codes so a test can reason about columns and offsets.
+    fn plain(line: &str) -> String {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(idx) = rest.find('\x1b') {
+            out.push_str(&rest[..idx]);
+            rest = match rest[idx..].find('m') {
+                Some(end) => &rest[idx + end + 1..],
+                None => "",
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The table is what `ibx doctor` exists to show: the value written in the
+    /// config file and the value the build really uses side by side, in columns
+    /// that line up, with every row that differs from the file marked.
+    #[test]
+    fn the_parameter_table_compares_config_with_effective() {
+        let rows = [
+            ParamRow {
+                key: "IBX_IMAGE_TAG",
+                file: Some("latest"),
+                value: Some("dev"),
+                source: "branch mapping",
+            },
+            ParamRow {
+                key: "IBX_IMAGE_NAME",
+                file: Some("my-svc"),
+                value: Some("my-svc"),
+                source: "the config file",
+            },
+            ParamRow {
+                key: "IBX_ORG",
+                file: None,
+                value: None,
+                source: "not set",
+            },
+        ];
+        let lines: Vec<String> = render_param_table(&rows).lines().map(plain).collect();
+
+        // Marked: the file says `latest`, the build uses `dev`. Not marked: the
+        // file's own value is what runs.
+        assert!(lines[1].starts_with("* IBX_IMAGE_TAG "), "{}", lines[1]);
+        assert!(lines[2].starts_with("  IBX_IMAGE_NAME "), "{}", lines[2]);
+        // The comparison reads left to right: file value, effective value, why.
+        let row = &lines[1];
+        let (file, value, source) = (
+            row.find("latest").unwrap(),
+            row.find("dev").unwrap(),
+            row.find("branch mapping").unwrap(),
+        );
+        assert!(file < value && value < source, "{}", row);
+        // A key nothing supplies is still a row, with a placeholder cell.
+        assert!(lines[3].contains(UNSET), "{}", lines[3]);
+        assert!(lines[3].ends_with("not set"), "{}", lines[3]);
+
+        // One column layout for the whole table, header included.
+        // Counted in characters: a cell may hold a multi-byte placeholder.
+        let column = |line: &str, text: &str| -> usize {
+            let idx = line.rfind(text).expect("column present");
+            line[..idx].chars().count()
+        };
+        let starts = [
+            column(&lines[0], "source"),
+            column(&lines[1], "branch mapping"),
+            column(&lines[2], "the config file"),
+            column(&lines[3], "not set"),
+        ];
+        assert!(starts.iter().all(|s| *s == starts[0]), "{:?}", starts);
+    }
+
+    /// A long value (several registries, several platforms) must not push the
+    /// source column past the edge of the terminal.
+    #[test]
+    fn long_values_are_cut_short() {
+        let long = "linux/amd64,".repeat(10);
+        let table = render_param_table(&[ParamRow {
+            key: "IBX_IMAGE_PLATFORM",
+            file: Some(&long),
+            value: Some(&long),
+            source: "config",
+        }]);
+        let row = plain(table.lines().nth(1).unwrap());
+        assert!(!row.contains(&long), "{}", row);
+        assert!(row.contains('\u{2026}'), "{}", row);
+        assert!(row.ends_with("config"), "{}", row);
+    }
 }

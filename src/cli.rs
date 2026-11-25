@@ -2,10 +2,32 @@
 //!
 //! Subcommand aliases (`load`/`l`, `p`, `t`) preserve muscle memory from the
 //! original shell helper. Build/push/tar share [`BuildArgs`] through flattening.
+//!
+//! `builder`, `compose` and `config` take their options on either side of the
+//! subcommand (`ibx builder --cache-max 8GB rebuild` == `ibx builder rebuild
+//! --cache-max 8GB`), which the dispatch resolves with `merged_with` below.
 
 use clap::{Args, Parser, Subcommand};
 use clap_complete::Shell;
 use std::path::PathBuf;
+
+/// One option of a grouped command, resolved from its two possible spellings.
+///
+/// `sub` is what the subcommand parsed, `parent` what was written before the
+/// subcommand, `default` the option's unset value. The subcommand wins when it
+/// was given explicitly, otherwise the parent's value is inherited.
+///
+/// Because clap fills unset options with the same default that is passed in
+/// here, `sub == default` is as close to "the user did not write it" as a
+/// flattened argument set gets; writing the default twice by hand simply keeps
+/// the default.
+fn inherit<T: PartialEq + Clone>(sub: T, parent: T, default: T) -> T {
+    if sub == default {
+        parent
+    } else {
+        sub
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -34,7 +56,8 @@ pub enum Commands {
     #[command(alias = "p")]
     Push(BuildArgs),
 
-    /// Export the image to a tar file (alias: t)
+    /// Export the image to a tar file, as an OCI layout when several platforms
+    /// are built (alias: t)
     #[command(alias = "t")]
     Tar(TarArgs),
 
@@ -238,7 +261,8 @@ pub struct RunArgs {
     #[command(flatten)]
     pub build: BuildArgs,
 
-    /// Arguments passed through to `docker run` (after `--`)
+    /// Arguments passed through to `docker run` (after `--`); they are placed
+    /// before the image name, so `docker run` reads them as its own options
     #[arg(last = true)]
     pub args: Vec<String>,
 }
@@ -290,16 +314,33 @@ pub struct TestArgs {
     pub reserved_space: Option<String>,
 }
 
+/// Defaults for `ibx builder`, shared by the clap attributes and
+/// [`BuilderArgs::default`] so the two can never disagree about what "unset"
+/// means — [`merged_with`](BuilderArgs::merged_with) depends on that.
+pub const DEFAULT_BUILDER_NAME: &str = "multi";
+/// Buildx driver used when `--driver` is omitted; the only driver that honours
+/// the `--network` / `--platform` options.
+pub const DEFAULT_BUILDER_DRIVER: &str = "docker-container";
+/// Network of the BuildKit container, see [`BuilderArgs::network`].
+pub const DEFAULT_BUILDER_NETWORK: &str = "host";
+/// BuildKit cache ceiling / reserved space, see [`BuilderArgs::cache_max`].
+pub const DEFAULT_CACHE_MAX: &str = "5GB";
+/// Reserved space of the stale-local-cache GC policy, see
+/// [`BuilderArgs::cache_reserved_local`].
+pub const DEFAULT_CACHE_RESERVED_LOCAL: &str = "5GB";
+/// How long stale local cache is kept, in seconds (48 hours).
+pub const DEFAULT_CACHE_KEEP_DURATION: u64 = 172_800;
+
 /// `builder` creates (or switches to) a buildx builder and configures BuildKit
 /// automatic garbage collection via a generated `buildkitd.toml`.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, PartialEq)]
 pub struct BuilderArgs {
     /// Builder instance name (default: multi)
-    #[arg(long, default_value = "multi")]
+    #[arg(long, default_value = DEFAULT_BUILDER_NAME)]
     pub name: String,
 
     /// Buildx driver for the builder (default: docker-container)
-    #[arg(long, default_value = "docker-container")]
+    #[arg(long, default_value = DEFAULT_BUILDER_DRIVER)]
     pub driver: String,
 
     /// BuildKit node name (default: <name>0)
@@ -310,7 +351,7 @@ pub struct BuilderArgs {
     /// (docker-container only). host lets pulls, registry mirrors and proxies
     /// reachable from the host work inside the builder. Pass an empty value
     /// (--network=) to omit the driver-opt.
-    #[arg(long, default_value = "host")]
+    #[arg(long, default_value = DEFAULT_BUILDER_NETWORK)]
     pub network: String,
 
     /// Platforms the builder advertises, e.g. linux/amd64,linux/arm64
@@ -322,16 +363,16 @@ pub struct BuilderArgs {
     /// Hard cache ceiling / GC reserved space, e.g. 5GB (gcreservedspace and
     /// the `all=true` policy's reservedSpace). Values above 10GB trigger a
     /// warning.
-    #[arg(long, default_value = "5GB")]
+    #[arg(long, default_value = DEFAULT_CACHE_MAX)]
     pub cache_max: String,
 
     /// Space kept for stale source.local / exec.cachemount / source.git.checkout
     /// before GC, e.g. 5GB (first gcpolicy)
-    #[arg(long, default_value = "5GB")]
+    #[arg(long, default_value = DEFAULT_CACHE_RESERVED_LOCAL)]
     pub cache_reserved_local: String,
 
     /// Max age in seconds before stale cache is collected, e.g. 172800 (48h)
-    #[arg(long, default_value_t = 172800)]
+    #[arg(long, default_value_t = DEFAULT_CACHE_KEEP_DURATION)]
     pub cache_keep_duration: u64,
 
     /// Use a custom buildkitd.toml instead of the generated one
@@ -345,6 +386,60 @@ pub struct BuilderArgs {
     /// Do not start the builder after creating it (buildx inspect --bootstrap)
     #[arg(long)]
     pub no_bootstrap: bool,
+}
+
+impl Default for BuilderArgs {
+    /// Every option at its default, used as the "the user did not write this"
+    /// reference by [`BuilderArgs::merged_with`].
+    fn default() -> Self {
+        Self {
+            name: DEFAULT_BUILDER_NAME.to_string(),
+            driver: DEFAULT_BUILDER_DRIVER.to_string(),
+            node: None,
+            network: DEFAULT_BUILDER_NETWORK.to_string(),
+            platform: None,
+            cache_max: DEFAULT_CACHE_MAX.to_string(),
+            cache_reserved_local: DEFAULT_CACHE_RESERVED_LOCAL.to_string(),
+            cache_keep_duration: DEFAULT_CACHE_KEEP_DURATION,
+            config: None,
+            no_use: false,
+            no_bootstrap: false,
+        }
+    }
+}
+
+impl BuilderArgs {
+    /// Resolve the builder options against `parent`, the flattened set the user
+    /// wrote before the subcommand: `ibx builder --cache-max 8GB rebuild` keeps
+    /// the 8GB cap instead of silently rebuilding with the 5GB default.
+    pub(crate) fn merged_with(&self, parent: &Self) -> Self {
+        let d = Self::default();
+        Self {
+            name: inherit(self.name.clone(), parent.name.clone(), d.name),
+            driver: inherit(self.driver.clone(), parent.driver.clone(), d.driver),
+            node: self.node.clone().or_else(|| parent.node.clone()),
+            network: inherit(self.network.clone(), parent.network.clone(), d.network),
+            platform: self.platform.clone().or_else(|| parent.platform.clone()),
+            cache_max: inherit(
+                self.cache_max.clone(),
+                parent.cache_max.clone(),
+                d.cache_max,
+            ),
+            cache_reserved_local: inherit(
+                self.cache_reserved_local.clone(),
+                parent.cache_reserved_local.clone(),
+                d.cache_reserved_local,
+            ),
+            cache_keep_duration: inherit(
+                self.cache_keep_duration,
+                parent.cache_keep_duration,
+                d.cache_keep_duration,
+            ),
+            config: self.config.clone().or_else(|| parent.config.clone()),
+            no_use: self.no_use || parent.no_use,
+            no_bootstrap: self.no_bootstrap || parent.no_bootstrap,
+        }
+    }
 }
 
 /// `ibx builder` groups the builder subcommands. When invoked with no
@@ -403,7 +498,7 @@ pub enum ConfigSubcommand {
 /// On Linux this is `/etc/docker/daemon.json`; on macOS/Windows it is the
 /// `dockerDaemonConfig` field of Docker Desktop's `settings.json`. Each provided
 /// flag overrides that key (other existing keys are preserved).
-#[derive(Args, Debug, Clone, Default)]
+#[derive(Args, Debug, Clone, Default, PartialEq)]
 pub struct DaemonArgs {
     /// Set registry-mirrors (repeatable), e.g. https://mirror.example.com
     #[arg(long)]
@@ -442,6 +537,50 @@ pub struct DaemonArgs {
     pub cgroup_driver: Option<String>,
 }
 
+impl DaemonArgs {
+    /// Resolve the daemon options against `parent`, the flattened set written
+    /// before the subcommand, so `ibx config --registry-mirror m daemon` sets
+    /// the mirror instead of silently applying nothing. Every field is empty by
+    /// default, so anything the subcommand left empty is inherited.
+    pub(crate) fn merged_with(&self, parent: &Self) -> Self {
+        let empty = Self::default();
+        Self {
+            registry_mirror: inherit(
+                self.registry_mirror.clone(),
+                parent.registry_mirror.clone(),
+                empty.registry_mirror,
+            ),
+            insecure_registry: inherit(
+                self.insecure_registry.clone(),
+                parent.insecure_registry.clone(),
+                empty.insecure_registry,
+            ),
+            data_root: self.data_root.clone().or_else(|| parent.data_root.clone()),
+            log_driver: self
+                .log_driver
+                .clone()
+                .or_else(|| parent.log_driver.clone()),
+            log_max_size: self
+                .log_max_size
+                .clone()
+                .or_else(|| parent.log_max_size.clone()),
+            log_max_file: self
+                .log_max_file
+                .clone()
+                .or_else(|| parent.log_max_file.clone()),
+            dns: inherit(self.dns.clone(), parent.dns.clone(), empty.dns),
+            storage_driver: self
+                .storage_driver
+                .clone()
+                .or_else(|| parent.storage_driver.clone()),
+            cgroup_driver: self
+                .cgroup_driver
+                .clone()
+                .or_else(|| parent.cgroup_driver.clone()),
+        }
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct BakeArgs {
     /// Targets and flags passed through to `docker buildx bake`
@@ -476,9 +615,10 @@ pub struct CompletionsArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct InitArgs {
-    /// Application / image name
-    #[arg(long, default_value = "app")]
-    pub name: String,
+    /// Application / image name (default: the git repository directory name,
+    /// sanitized, else `app`)
+    #[arg(long)]
+    pub name: Option<String>,
 
     /// Target directory for the generated .ibx file
     #[arg(long)]
@@ -490,10 +630,14 @@ pub struct InitArgs {
 /// running service. The shared options are flattened onto `ComposeCmd` (so
 /// `ibx compose --file x up` works) and repeated on each subcommand (mirrors the
 /// `builder` pattern).
-#[derive(Args, Debug, Clone, Default)]
+///
+/// Compose file written when `--file` is omitted.
+pub const DEFAULT_COMPOSE_FILE: &str = "docker-compose.yml";
+
+#[derive(Args, Debug, Clone, PartialEq)]
 pub struct ComposeArgs {
     /// Path to the docker-compose file (default: docker-compose.yml)
-    #[arg(short = 'f', long, default_value = "docker-compose.yml")]
+    #[arg(short = 'f', long, default_value = DEFAULT_COMPOSE_FILE)]
     pub file: PathBuf,
 
     /// Override the image/repository name (defaults to `IBX_IMAGE_NAME`)
@@ -545,6 +689,48 @@ pub struct ComposeArgs {
     pub force: bool,
 }
 
+impl Default for ComposeArgs {
+    /// Every option at its default; the "the user did not write this" reference
+    /// for [`ComposeArgs::merged_with`].
+    fn default() -> Self {
+        Self {
+            file: PathBuf::from(DEFAULT_COMPOSE_FILE),
+            name: None,
+            registry: None,
+            org: None,
+            tag: None,
+            ports: None,
+            volumes: None,
+            env_file: None,
+            cpu: None,
+            memory: None,
+            force: false,
+        }
+    }
+}
+
+impl ComposeArgs {
+    /// Resolve the compose options against `parent`, the flattened set written
+    /// before the subcommand, so `ibx compose --file prod.yml up` refreshes
+    /// `prod.yml` rather than the default file.
+    pub(crate) fn merged_with(&self, parent: &Self) -> Self {
+        let d = Self::default();
+        Self {
+            file: inherit(self.file.clone(), parent.file.clone(), d.file),
+            name: self.name.clone().or_else(|| parent.name.clone()),
+            registry: self.registry.clone().or_else(|| parent.registry.clone()),
+            org: self.org.clone().or_else(|| parent.org.clone()),
+            tag: self.tag.clone().or_else(|| parent.tag.clone()),
+            ports: self.ports.clone().or_else(|| parent.ports.clone()),
+            volumes: self.volumes.clone().or_else(|| parent.volumes.clone()),
+            env_file: self.env_file.clone().or_else(|| parent.env_file.clone()),
+            cpu: self.cpu.clone().or_else(|| parent.cpu.clone()),
+            memory: self.memory.clone().or_else(|| parent.memory.clone()),
+            force: self.force || parent.force,
+        }
+    }
+}
+
 /// `ibx compose` groups the compose subcommands. With no subcommand (e.g.
 /// `ibx compose`) it behaves like `up` (one-click update + recreate).
 #[derive(Args, Debug, Clone)]
@@ -565,11 +751,159 @@ pub enum ComposeSubcommand {
     #[command(alias = "gen")]
     Init(ComposeArgs),
 
-    /// Pull the latest image and recreate the service — one-click update
-    /// (alias: u)
+    /// Pull the latest image and recreate the service — one-click update. With no
+    /// registry configured there is nothing to pull, so the service is recreated
+    /// from the image on this host (alias: u)
     #[command(alias = "u")]
     Up(ComposeArgs),
 
     /// Stop and remove the service (`docker compose down`)
     Down(ComposeArgs),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BuilderArgs, BuilderSubcommand, Cli, Commands, ComposeArgs, ComposeSubcommand,
+        ConfigSubcommand, DaemonArgs, DEFAULT_COMPOSE_FILE,
+    };
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args)
+            .unwrap_or_else(|e| panic!("`ibx {}` failed to parse: {e}", args.join(" ")))
+    }
+
+    /// The options of a grouped command may be written on either side of the
+    /// subcommand, so the ones before it must survive into it.
+    #[test]
+    fn options_before_a_subcommand_are_inherited() {
+        let Cli {
+            command: Some(Commands::Compose(cmd)),
+            ..
+        } = parse(&["ibx", "compose", "--file", "prod.yml", "--cpu", "2.0", "up"])
+        else {
+            panic!("expected a compose command");
+        };
+        let Some(ComposeSubcommand::Up(up)) = &cmd.command else {
+            panic!("expected the up subcommand");
+        };
+        let merged = up.merged_with(&cmd.args);
+        assert_eq!(merged.file, PathBuf::from("prod.yml"));
+        assert_eq!(merged.cpu.as_deref(), Some("2.0"));
+    }
+
+    #[test]
+    fn a_builder_option_before_the_subcommand_is_inherited() {
+        let Cli {
+            command: Some(Commands::Builder(cmd)),
+            ..
+        } = parse(&[
+            "ibx",
+            "builder",
+            "--cache-max",
+            "8GB",
+            "--no-use",
+            "rebuild",
+        ])
+        else {
+            panic!("expected a builder command");
+        };
+        let Some(BuilderSubcommand::Rebuild(rebuild)) = &cmd.command else {
+            panic!("expected the rebuild subcommand");
+        };
+        let merged = rebuild.merged_with(&cmd.args);
+        assert_eq!(merged.cache_max, "8GB");
+        assert!(merged.no_use);
+    }
+
+    #[test]
+    fn a_daemon_option_before_the_subcommand_is_inherited() {
+        let Cli {
+            command: Some(Commands::Config(cmd)),
+            ..
+        } = parse(&[
+            "ibx",
+            "config",
+            "--registry-mirror",
+            "https://m.example",
+            "daemon",
+        ])
+        else {
+            panic!("expected a config command");
+        };
+        let Some(ConfigSubcommand::Daemon(daemon)) = &cmd.command else {
+            panic!("expected the daemon subcommand");
+        };
+        assert_eq!(
+            daemon.merged_with(&cmd.daemon).registry_mirror,
+            vec!["https://m.example".to_string()]
+        );
+    }
+
+    /// The more specific spelling still wins, and a command that names nothing
+    /// keeps the documented default.
+    #[test]
+    fn the_subcommand_option_still_wins_and_nothing_given_keeps_the_default() {
+        let Cli {
+            command: Some(Commands::Compose(cmd)),
+            ..
+        } = parse(&["ibx", "compose", "--file", "a.yml", "up", "--file", "b.yml"])
+        else {
+            panic!("expected a compose command");
+        };
+        let Some(ComposeSubcommand::Up(up)) = &cmd.command else {
+            panic!("expected the up subcommand");
+        };
+        assert_eq!(up.merged_with(&cmd.args).file, PathBuf::from("b.yml"));
+
+        let Cli {
+            command: Some(Commands::Compose(cmd)),
+            ..
+        } = parse(&["ibx", "compose", "up"])
+        else {
+            panic!("expected a compose command");
+        };
+        let Some(ComposeSubcommand::Up(up)) = &cmd.command else {
+            panic!("expected the up subcommand");
+        };
+        assert_eq!(
+            up.merged_with(&cmd.args).file,
+            PathBuf::from(DEFAULT_COMPOSE_FILE)
+        );
+    }
+
+    /// The merge rule is "subcommand value equals the default => inherit", so
+    /// the defaults the attributes advertise and the ones `Default` compares
+    /// against have to be the same values.
+    #[test]
+    fn the_argument_defaults_match_the_clap_defaults() {
+        let Cli {
+            command: Some(Commands::Builder(cmd)),
+            ..
+        } = parse(&["ibx", "builder"])
+        else {
+            panic!("expected a builder command");
+        };
+        assert_eq!(cmd.args, BuilderArgs::default());
+
+        let Cli {
+            command: Some(Commands::Compose(cmd)),
+            ..
+        } = parse(&["ibx", "compose"])
+        else {
+            panic!("expected a compose command");
+        };
+        assert_eq!(cmd.args, ComposeArgs::default());
+
+        let Cli {
+            command: Some(Commands::Config(cmd)),
+            ..
+        } = parse(&["ibx", "config"])
+        else {
+            panic!("expected a config command");
+        };
+        assert_eq!(cmd.daemon, DaemonArgs::default());
+    }
 }

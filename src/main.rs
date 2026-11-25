@@ -28,41 +28,41 @@ fn main() {
 
 fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
+        // The pre-flight doctor sees the same options as the build it guards,
+        // so it can report the parameters that build will really use.
         Some(Commands::Build(args)) => {
-            commands::doctor(args.name.as_deref(), args.tag.first().map(String::as_str))?;
+            commands::doctor(Some(&args), docker::BuildMode::Load)?;
             commands::build(&args)
         }
         Some(Commands::Push(args)) => {
-            commands::doctor(args.name.as_deref(), args.tag.first().map(String::as_str))?;
+            commands::doctor(Some(&args), docker::BuildMode::Push)?;
             commands::push(&args)
         }
         Some(Commands::Tar(args)) => {
-            commands::doctor(
-                args.build.name.as_deref(),
-                args.build.tag.first().map(String::as_str),
-            )?;
+            commands::doctor(Some(&args.build), docker::BuildMode::Tar)?;
             commands::tar(&args)
         }
         Some(Commands::Test(args)) => {
-            commands::doctor(
-                args.build.name.as_deref(),
-                args.build.tag.first().map(String::as_str),
-            )?;
+            commands::doctor(Some(&args.build), docker::BuildMode::Load)?;
             commands::test(&args)
         }
         Some(Commands::Run(args)) => {
-            commands::doctor(
-                args.build.name.as_deref(),
-                args.build.tag.first().map(String::as_str),
-            )?;
+            commands::doctor(Some(&args.build), docker::BuildMode::Load)?;
             commands::run(&args)
         }
         Some(Commands::Pull) => commands::pull(),
         Some(Commands::Clean) => commands::clean(),
         Some(Commands::Prune(args)) => commands::prune(&args),
-        Some(Commands::Builder(cmd)) => match cmd.command {
-            Some(cli::BuilderSubcommand::Rebuild(args)) => commands::rebuild(&args),
-            Some(cli::BuilderSubcommand::Create(args)) => commands::builder(&args),
+        // Options written before the subcommand are inherited by it, so
+        // `ibx builder --cache-max 8GB rebuild` behaves like the same command
+        // with the option after the subcommand.
+        Some(Commands::Builder(cmd)) => match &cmd.command {
+            Some(cli::BuilderSubcommand::Rebuild(args)) => {
+                commands::rebuild(&args.merged_with(&cmd.args))
+            }
+            Some(cli::BuilderSubcommand::Create(args)) => {
+                commands::builder(&args.merged_with(&cmd.args))
+            }
             None => commands::builder(&cmd.args),
         },
         Some(Commands::Inspect) => commands::inspect(),
@@ -71,13 +71,13 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Promote(args)) => commands::promote(&args),
         Some(Commands::Scan(args)) => commands::scan(&args),
         Some(Commands::Init(args)) => commands::init(&args),
-        Some(Commands::Doctor) => commands::doctor(None, None),
+        Some(Commands::Doctor) => commands::doctor(None, docker::BuildMode::Load),
         Some(Commands::Config(cmd)) => commands::config(&cmd),
         Some(Commands::Completions(args)) => commands::completions(&args),
-        Some(Commands::Compose(cmd)) => match cmd.command {
-            Some(cli::ComposeSubcommand::Init(args)) => compose::init(&args),
-            Some(cli::ComposeSubcommand::Up(args)) => compose::up(&args),
-            Some(cli::ComposeSubcommand::Down(args)) => compose::down(&args),
+        Some(Commands::Compose(cmd)) => match &cmd.command {
+            Some(cli::ComposeSubcommand::Init(args)) => compose::init(&args.merged_with(&cmd.args)),
+            Some(cli::ComposeSubcommand::Up(args)) => compose::up(&args.merged_with(&cmd.args)),
+            Some(cli::ComposeSubcommand::Down(args)) => compose::down(&args.merged_with(&cmd.args)),
             None => compose::up(&cmd.args),
         },
         None => {

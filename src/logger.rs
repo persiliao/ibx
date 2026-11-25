@@ -64,6 +64,27 @@ pub fn warning(msg: &str) {
     tip(msg);
 }
 
+/// Return `msg` in bold yellow: used for an effective value that differs from
+/// what the config file says.
+pub fn emphasize(msg: &str) -> String {
+    paint(msg, "1;33")
+}
+
+/// Return `msg` dimmed, for the secondary column of a table.
+pub fn dim(msg: &str) -> String {
+    paint(msg, "90")
+}
+
+/// Wrap `msg` in an SGR sequence, but only when colors are on: the caller pads
+/// the plain text first, so the alignment of a table survives either way.
+fn paint(msg: &str, sgr: &str) -> String {
+    if use_color() {
+        format!("\x1b[{}m{}\x1b[0m", sgr, msg)
+    } else {
+        msg.to_string()
+    }
+}
+
 pub fn error(msg: &str) {
     eprintln!("{} {}", stamp("ERROR", "1;31"), msg);
 }

@@ -19,9 +19,11 @@ use std::path::Path;
 /// Name: `--name` overrides `IBX_IMAGE_NAME` (required). Registry: `--registry`
 /// overrides the first comma-separated `IBX_REGISTRY` entry (compose supports a
 /// single image host). Org: `--org` overrides `IBX_ORG`, joined between the
-/// registry and the name. Tag: `--tag` overrides; otherwise prefer `latest` when
-/// it appears in `IBX_IMAGE_TAG` (the common rolling-update case), else the first
-/// tag; falls back to `latest`.
+/// registry and the name. Tag: `--tag` overrides — blank counts as unset, the way
+/// the CPU and memory flags read them — otherwise prefer `latest` when it appears
+/// in `IBX_IMAGE_TAG` (the common rolling-update case), else its first tag. An
+/// unset `IBX_IMAGE_TAG` keeps the build's default of today's date, a blank one
+/// falls back to `latest`.
 fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
     let cfg = config::load_config();
     let app_name = match &args.name {
@@ -34,10 +36,7 @@ fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
         })?,
     };
 
-    let registry = match &args.registry {
-        Some(r) => first_split(r),
-        None => cfg.get_owned("IBX_REGISTRY").and_then(|r| first_split(&r)),
-    };
+    let registry = resolve_registry(args);
 
     let org = match &args.org {
         Some(o) => {
@@ -51,8 +50,8 @@ fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
         None => cfg.get_owned("IBX_ORG").map(|s| s.trim().to_string()),
     };
 
-    let tag = match &args.tag {
-        Some(t) => t.trim().to_string(),
+    let tag = match args.tag.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => t.to_string(),
         None => {
             let tags_raw = cfg
                 .get_owned("IBX_IMAGE_TAG")
@@ -65,12 +64,16 @@ fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
             if tags.iter().any(|t| t == "latest") {
                 "latest".to_string()
             } else {
-                tags.into_iter().next().unwrap_or_else(|| "latest".to_string())
+                tags.into_iter()
+                    .next()
+                    .unwrap_or_else(|| "latest".to_string())
             }
         }
     };
 
-    let reg_host = registry.as_deref().map(|r| r.trim_end_matches('/').to_string());
+    let reg_host = registry
+        .as_deref()
+        .map(|r| r.trim_end_matches('/').to_string());
     let has_registry = reg_host.is_some();
 
     let mut base = if has_registry {
@@ -92,6 +95,18 @@ fn resolve_image_ref(args: &ComposeArgs) -> Result<String> {
         base = format!("{}/{}", base, app_name);
     }
     Ok(format!("{}:{}", base, tag))
+}
+
+/// The registry the compose image comes from: `--registry` (first
+/// comma-separated value) overrides the first `IBX_REGISTRY` entry. `None` means
+/// the reference is a bare name with no registry to pull it from.
+fn resolve_registry(args: &ComposeArgs) -> Option<String> {
+    match &args.registry {
+        Some(r) => first_split(r),
+        None => config::load_config()
+            .get_owned("IBX_REGISTRY")
+            .and_then(|r| first_split(&r)),
+    }
 }
 
 /// Take the first non-empty, comma-separated segment of `s`.
@@ -265,6 +280,11 @@ fn write_compose(args: &ComposeArgs) -> Result<()> {
                  (add it to your .ibx config or pass --name)"
             )
         })?;
+    // The name doubles as the YAML service key, so a blank one writes a compose
+    // file that no longer parses (`  :`).
+    if name.trim().is_empty() {
+        bail!("compose service name is empty (set IBX_IMAGE_NAME or pass --name)");
+    }
     let image_ref = resolve_image_ref(args)?;
     let ports = resolve_list(args, ListFlag::Ports);
     let volumes = resolve_list(args, ListFlag::Volumes);
@@ -273,13 +293,7 @@ fn write_compose(args: &ComposeArgs) -> Result<()> {
     let memory = resolve_scalar(args.memory.clone(), "IBX_COMPOSE_MEMORY", "512m");
 
     let content = render_compose(
-        &name,
-        &image_ref,
-        &ports,
-        &volumes,
-        &env_file,
-        &cpu,
-        &memory,
+        &name, &image_ref, &ports, &volumes, &env_file, &cpu, &memory,
     );
     std::fs::write(&args.file, &content)
         .with_context(|| format!("failed to write {}", args.file.display()))?;
@@ -339,7 +353,11 @@ fn run_compose(file: &Path, extra: &[&str]) -> Result<()> {
         .status()
         .with_context(|| format!("failed to spawn `docker compose {}`", extra.join(" ")))?;
     if !status.success() {
-        bail!("docker compose {} failed (exit status: {})", extra.join(" "), status);
+        bail!(
+            "docker compose {} failed (exit status: {})",
+            extra.join(" "),
+            status
+        );
     }
     Ok(())
 }
@@ -359,8 +377,19 @@ pub fn up(args: &ComposeArgs) -> Result<()> {
         bail!("Docker daemon is not accessible");
     }
 
-    logger::info("Pulling the latest image(s)...");
-    run_compose(&args.file, &["pull"])?;
+    // Only a registry-backed image has something to pull. Without a registry the
+    // generated file names an image built on this host, and `docker compose pull`
+    // answers "pull access denied" — which used to abort the one-click update
+    // before anything was recreated.
+    if resolve_registry(args).is_some() {
+        logger::info("Pulling the latest image(s)...");
+        run_compose(&args.file, &["pull"])?;
+    } else {
+        logger::tip(
+            "No registry configured (IBX_REGISTRY / --registry): skipping the pull and \
+             recreating from the image on this host",
+        );
+    }
 
     logger::info("Recreating the service with the updated image...");
     run_compose(&args.file, &["up", "-d", "--force-recreate"])?;

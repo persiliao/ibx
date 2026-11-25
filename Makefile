@@ -7,8 +7,9 @@
 #       brew install zig            # macOS
 #       apt-get install zig -y      # Debian/Ubuntu
 #
-# Windows is NOT supported: ibx relies on Unix-only libc APIs (geteuid,
-# localtime_r) and does not compile for Windows.
+# Windows: only the mingw build (x86_64-pc-windows-gnu) can be cross-compiled
+# here. The artifacts the release workflow publishes are the MSVC ones
+# (x86_64/aarch64-pc-windows-msvc), built on a Windows runner.
 
 # Make the rustup toolchain's `cargo` win over any Homebrew/other shadow on
 # PATH, so cargo-zigbuild's spawned `cargo` finds the cross-target std.
@@ -32,10 +33,12 @@ export LINUX_GLIBC
 # Rustup targets needed for every shortcut below.
 TARGETS := aarch64-apple-darwin x86_64-apple-darwin \
            x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
-           x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+           x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+           x86_64-pc-windows-gnu
 
 .PHONY: help build targets zigbuild-install \
-        build-macos build-linux build-linux-musl check-linux build-all clean
+        build-macos build-linux build-linux-musl build-windows \
+        check-linux build-all clean
 
 help:
 	@echo "ibx build shortcuts:"
@@ -45,6 +48,7 @@ help:
 	@echo "  make build-macos       # universal macOS (arm64+x86_64) -> dist/ibx"
 	@echo "  make build-linux       # x86_64 + aarch64 Linux (glibc)"
 	@echo "  make build-linux-musl  # x86_64 + aarch64 Linux (static musl)"
+	@echo "  make build-windows     # x86_64 Windows (mingw; CI ships MSVC)"
 	@echo "  make build-all         # all of the above"
 
 build:
@@ -82,10 +86,14 @@ build-linux-musl:
 	  target/x86_64-unknown-linux-musl/release/ibx \
 	  target/aarch64-unknown-linux-musl/release/ibx
 
+build-windows:
+	$(CARGO) $(ZBB) x86_64-pc-windows-gnu
+	@echo "dist artifact: target/x86_64-pc-windows-gnu/release/ibx.exe"
+
 check-linux:
 	tools/check-linux.sh
 
-build-all: build-macos build-linux build-linux-musl
+build-all: build-macos build-linux build-linux-musl build-windows
 	@echo "All cross-platform builds finished."
 
 clean:

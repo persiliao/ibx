@@ -88,12 +88,55 @@ pub fn git_branch() -> Option<String> {
     git_capture(&["rev-parse", "--abbrev-ref", "HEAD"])
 }
 
+/// Current branch exactly as git reports it (`feature/login`, not the
+/// docker-safe `feature-login` [`git_branch`] returns). Patterns in
+/// `IBX_IMAGE_TAG_BRANCH` are written the git way, so they match this.
+pub fn git_branch_name() -> Option<String> {
+    git_capture_raw(&["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+/// Repository name of the current checkout (its top-level directory), already
+/// sanitized into a valid image/repository name, or `None` outside a git repo.
+/// Used by `ibx init` to propose a sensible `IBX_IMAGE_NAME`.
+pub fn git_repo_name() -> Option<String> {
+    let root = git_capture_raw(&["rev-parse", "--show-toplevel"])?;
+    let dir = std::path::Path::new(&root)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())?;
+    sanitize_image_name(&dir)
+}
+
+/// Normalize an arbitrary string (a repo directory name, usually) into a
+/// repository name Docker accepts: lowercase, and anything outside
+/// `a-z 0-9 . _ -` folded into `-`. `None` when nothing usable remains.
+pub fn sanitize_image_name(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in raw.trim().chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || c == '.' {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out
+        .trim_matches(|c| c == '-' || c == '.' || c == '_')
+        .to_string();
+    (!out.is_empty()).then_some(out)
+}
+
 /// Return `git describe --tags --always`, or `None`.
 pub fn git_describe() -> Option<String> {
     git_capture(&["describe", "--tags", "--always"])
 }
 
 fn git_capture(args: &[&str]) -> Option<String> {
+    git_capture_raw(args).map(|s| s.replace('/', "-"))
+}
+
+/// Run git and return trimmed stdout unchanged (unlike [`git_capture`], which
+/// also maps `/` to `-` for docker-tag safety).
+fn git_capture_raw(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     if !out.status.success() {
         return None;
@@ -102,8 +145,7 @@ fn git_capture(args: &[&str]) -> Option<String> {
     if s.is_empty() {
         None
     } else {
-        // Sanitize refs that are illegal in a docker tag (e.g. `feature/x`).
-        Some(s.replace('/', "-"))
+        Some(s)
     }
 }
 
@@ -324,12 +366,6 @@ pub fn dangling_ids() -> Result<Vec<String>> {
         .collect())
 }
 
-/// Collect the full, de-duplicated list of tags for this build.
-///
-/// Both the `--tag` CLI flag and the `IBX_IMAGE_TAG` config value accept
-/// comma-separated tags (e.g. `1,2,3` expands to three tags). Each entry is
-/// split, trimmed, and empty segments are skipped; the final list is
-/// de-duplicated.
 /// The host's own Docker target platform, e.g. `linux/arm64` on Apple Silicon
 /// or `linux/amd64` on an x86_64 machine. Container builds always target Linux,
 /// so the OS part is fixed to `linux` regardless of the host OS.
@@ -347,146 +383,333 @@ fn native_platform() -> String {
     format!("linux/{}", arch)
 }
 
-fn resolve_tags(opts: &BuildOpts) -> Vec<String> {
-    let mut tags: Vec<String> = Vec::new();
-    let mut push = |t: String| {
-        if !t.is_empty() && !tags.contains(&t) {
-            tags.push(t);
+/// Config key that maps git branch patterns to image tags, git-flow style:
+/// `IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,feature/*=preview,*=snapshot`.
+pub(crate) const BRANCH_TAG_KEY: &str = "IBX_IMAGE_TAG_BRANCH";
+
+/// Match `text` against a `*` glob: `*` stands for any run of characters,
+/// `/` included, and every other character is literal.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let mut segments = pattern.split('*');
+    let first = segments.next().unwrap_or_default();
+    let mut rest = match text.strip_prefix(first) {
+        Some(rest) => rest,
+        None => return false,
+    };
+    for segment in segments {
+        if segment.is_empty() {
+            continue; // `**` behaves like `*`
         }
+        match rest.find(segment) {
+            Some(idx) => rest = &rest[idx + segment.len()..],
+            None => return false,
+        }
+    }
+    // A pattern that does not end in `*` must consume the whole branch name.
+    pattern.ends_with('*') || rest.is_empty()
+}
+
+/// How specific a pattern is: literal characters beat wildcards, so `main`
+/// outranks `release/1.*`, which outranks `release/*`, which outranks the
+/// `*` catch-all.
+fn pattern_specificity(pattern: &str) -> usize {
+    pattern.chars().filter(|c| *c != '*').count()
+}
+
+/// Pick the tags `spec` assigns to `branch`.
+///
+/// `spec` is a comma-separated list of `<pattern>=<tag>` entries — one tag per
+/// entry, an entry without `=` is ignored. Patterns are matched against both
+/// the raw branch name and its docker-safe `-` form, so `feature/x=...` and
+/// `feature-x=...` behave the same. Only the most specific matches win: an
+/// exact name outranks any glob, a longer glob outranks a shorter one, and
+/// `*` applies only when nothing else matched. A branch no entry matches
+/// contributes no tags.
+fn tags_for_branch(branch: &str, spec: &str) -> Vec<String> {
+    let sanitized = branch.replace('/', "-");
+    let mut best: Vec<String> = Vec::new();
+    let mut best_score = 0;
+    for entry in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((pattern, tag)) = entry.split_once('=') else {
+            continue;
+        };
+        let (pattern, tag) = (pattern.trim(), tag.trim());
+        if tag.is_empty() {
+            continue;
+        }
+        if !(glob_match(pattern, branch) || glob_match(pattern, &sanitized)) {
+            continue;
+        }
+        let score = pattern_specificity(pattern);
+        if score > best_score {
+            best.clear();
+            best_score = score;
+        }
+        if score == best_score {
+            best.push(tag.to_string());
+        }
+    }
+    best
+}
+
+/// The tags `IBX_IMAGE_TAG_BRANCH` assigns to the current git branch, with the
+/// branch they were matched against (the name `ibx doctor` attributes the tags
+/// to).
+///
+/// `None` means "no per-branch configuration applies": the key is unset, the
+/// working tree is not git-managed, or no entry matches the branch. Callers
+/// then fall back to `IBX_IMAGE_TAG`.
+fn branch_tag_match() -> Option<(String, Vec<String>)> {
+    let spec = config::load_config().get_owned(BRANCH_TAG_KEY)?;
+    let branch = git_branch_name()?;
+    let tags = tags_for_branch(&branch, &spec);
+    (!tags.is_empty()).then_some((branch, tags))
+}
+
+/// Collect the full, de-duplicated list of tags for this build, and name the
+/// layer its base list came from (`--tag`, the branch mapping, `config`, or the
+/// date default) plus whichever flags added tags on top.
+///
+/// Both the `--tag` CLI flag and the `IBX_IMAGE_TAG` config value accept
+/// comma-separated tags (e.g. `1,2,3` expands to three tags). Each entry is
+/// split, trimmed, and empty segments are skipped; the final list is
+/// de-duplicated. Everything can cancel out — `--tag ,` for instance leaves no
+/// tag at all — so callers must handle an empty list.
+fn resolve_tags(opts: &BuildOpts) -> (Vec<String>, String) {
+    let mut tags: Vec<String> = Vec::new();
+    // Returns whether the tag was new, so the reported origin only names flags
+    // that really contributed one.
+    let mut push = |t: String| -> bool {
+        if t.is_empty() || tags.contains(&t) {
+            return false;
+        }
+        tags.push(t);
+        true
     };
 
-    if opts.tag.is_empty() {
-        // No explicit --tag: fall back to IBX_IMAGE_TAG (comma-separated),
-        // then today's date.
-        let base = config::load_config()
-            .get_owned("IBX_IMAGE_TAG")
-            .unwrap_or_else(crate::clock::local_date_ymd);
+    let mut source = if opts.tag.is_empty() {
+        // No explicit --tag: the per-branch mapping wins over the flat
+        // IBX_IMAGE_TAG value — that is the point of configuring tags by
+        // branch, `develop` must not inherit the `latest` set for `main` —
+        // which in turn beats today's date.
+        let (base, origin) = match branch_tag_match() {
+            Some((branch, matched)) => (
+                matched.join(","),
+                format!("{} \u{2192} {}", BRANCH_TAG_KEY, branch),
+            ),
+            None => match config::load_config().get_owned("IBX_IMAGE_TAG") {
+                Some(value) => (value, "config".to_string()),
+                None => (
+                    crate::clock::local_date_ymd(),
+                    "default: today's date".to_string(),
+                ),
+            },
+        };
         for part in base.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            push(part.to_string());
+            let _ = push(part.to_string());
         }
+        origin
     } else {
         for t in &opts.tag {
             for part in t.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                push(part.to_string());
+                let _ = push(part.to_string());
             }
         }
-    }
-    if opts.latest {
-        push("latest".to_string());
+        "--tag".to_string()
+    };
+
+    let mut added: Vec<&str> = Vec::new();
+    if opts.latest && push("latest".to_string()) {
+        added.push("--latest");
     }
     if opts.tag_sha {
-        if let Some(sha) = git_short_sha() {
-            push(sha);
-        } else {
-            logger::warn("--tag-sha ignored: not a git repository");
+        match git_short_sha() {
+            Some(sha) => {
+                if push(sha) {
+                    added.push("--tag-sha");
+                }
+            }
+            None => logger::warn("--tag-sha ignored: not a git repository"),
         }
     }
     if opts.tag_branch {
-        if let Some(b) = git_branch() {
-            // Tag with `<branch>-<git-sha>` when git-managed (slashes → `-`),
-            // falling back to the bare branch name if the SHA can't be read.
-            match git_short_sha() {
-                Some(sha) => push(format!("{}-{}", b, sha)),
-                None => push(b),
+        match git_branch() {
+            Some(b) => {
+                // Tag with `<branch>-<git-sha>` when git-managed (slashes → `-`),
+                // falling back to the bare branch name if the SHA can't be read.
+                let tag = match git_short_sha() {
+                    Some(sha) => format!("{}-{}", b, sha),
+                    None => b,
+                };
+                if push(tag) {
+                    added.push("--tag-branch");
+                }
             }
-        } else {
-            logger::warn("--tag-branch ignored: not a git repository");
+            None => logger::warn("--tag-branch ignored: not a git repository"),
         }
     }
     if opts.git {
-        if let Some(d) = git_describe() {
-            push(d);
-        } else {
-            logger::warn("--git ignored: not a git repository");
+        match git_describe() {
+            Some(desc) => {
+                if push(desc) {
+                    added.push("--git");
+                }
+            }
+            None => logger::warn("--git ignored: not a git repository"),
         }
     }
-    tags
+    if !added.is_empty() {
+        source = format!("{} + {}", source, added.join(" + "));
+    }
+    (tags, source)
 }
 
-/// Assemble (but do not execute) the `docker buildx build` command for `mode`.
+/// Split repeatable-flag values and comma-separated config values into the
+/// trimmed, non-empty entries they stand for.
+fn split_list<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    values
+        .into_iter()
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A resolved parameter together with the layer of the precedence chain that
+/// supplied it.
 ///
-/// Returns the constructed [`Command`] plus the primary image reference. This is
-/// the shared core used by both [`buildx_build`] (which executes) and
-/// [`preview_build`] (dry-run of every output mode). Platform is required for
-/// push/tar, matching the real build contract.
-pub fn build_buildx_cmd(
-    opts: &BuildOpts,
-    mode: BuildMode,
-    tar_path: &Path,
-) -> Result<(Command, String, Vec<String>)> {
-    // Load the config file (parsed once into an in-memory map). Build parameters
-    // are read from this map — never from the process environment.
+/// `source` is display text for `ibx doctor`: the CLI flag that won, `config`,
+/// the branch mapping that matched, the ibx default that filled the gap, or
+/// `not set` when nothing supplied a value at all.
+#[derive(Debug, Clone)]
+pub struct Sourced<T> {
+    pub value: T,
+    pub source: String,
+}
+
+impl Sourced<Option<String>> {
+    /// A config-file value and its origin, `not set` when the file is silent
+    /// and no flag competed with it.
+    fn from_config(value: Option<String>) -> Self {
+        Sourced {
+            source: if value.is_some() { "config" } else { "not set" }.to_string(),
+            value,
+        }
+    }
+}
+
+/// The parameters that decide what a build produces, already resolved the way
+/// [`build_buildx_cmd`] will hand them to buildx.
+#[derive(Debug, Clone)]
+pub struct ResolvedBuild {
+    /// Image/repository name.
+    pub name: Sourced<Option<String>>,
+    /// Registries to push to; an empty list keeps the build on the local daemon.
+    pub registries: Sourced<Vec<String>>,
+    /// Organization / namespace under each registry.
+    pub org: Sourced<Option<String>>,
+    /// Every tag the build produces, in `-t` order.
+    pub tags: Sourced<Vec<String>>,
+    /// Value for `docker buildx --platform`.
+    pub platform: Sourced<Option<String>>,
+    /// `[registry/][org/]name` per registry: the prefix of every `-t` argument.
+    /// Empty while the image name is unset — there is nothing to name.
+    pub bases: Vec<String>,
+    /// Every image reference the build produces: `bases` × `tags`.
+    pub refs: Vec<String>,
+}
+
+/// Resolve `opts` against the config file, the current git branch, and the
+/// defaults that apply to `mode`.
+///
+/// [`build_buildx_cmd`] assembles its arguments from this and `ibx doctor`
+/// prints it, so the pre-flight table cannot disagree with what runs.
+pub fn resolve(opts: &BuildOpts, mode: BuildMode) -> ResolvedBuild {
+    // Build parameters are read from the parsed config map — never from the
+    // process environment.
     let cfg = config::load_config();
 
-    let app_name = match &opts.name {
-        Some(n) => n.clone(),
-        None => cfg
-            .get_owned("IBX_IMAGE_NAME")
-            .ok_or_else(|| {
-                anyhow!(
-                    "required config 'IBX_IMAGE_NAME' is not set \
-                     (add it to your config file or pass --name)"
-                )
-            })?,
+    let name = match &opts.name {
+        Some(n) => Sourced {
+            value: Some(n.clone()),
+            source: "--name".to_string(),
+        },
+        None => Sourced::from_config(cfg.get_owned("IBX_IMAGE_NAME")),
     };
 
-    let env_platform = cfg.get_owned("IBX_IMAGE_PLATFORM");
-    // Local `build`/`load` targets the host's own architecture: ignore the
-    // configured (possibly multi-arch) `IBX_IMAGE_PLATFORM` and default to the
-    // native platform. An explicit `--platform` still wins if the user pins one.
-    let platform = if matches!(mode, BuildMode::Load) {
-        opts.platform.clone().or_else(|| Some(native_platform()))
-    } else {
-        opts.platform.clone().or(env_platform)
+    // Local `build`/`load` targets the host's own architecture: the configured
+    // (possibly multi-arch) `IBX_IMAGE_PLATFORM` is ignored there, while an
+    // explicit `--platform` wins in every mode.
+    let platform = match &opts.platform {
+        Some(p) => Sourced {
+            value: Some(p.clone()),
+            source: "--platform".to_string(),
+        },
+        None if matches!(mode, BuildMode::Load) => Sourced {
+            value: Some(native_platform()),
+            source: "host arch (`ibx build` ignores IBX_IMAGE_PLATFORM)".to_string(),
+        },
+        None => Sourced::from_config(cfg.get_owned("IBX_IMAGE_PLATFORM")),
     };
 
-    // Platform is required for push/tar, optional for local load builds.
-    if !matches!(mode, BuildMode::Load) && platform.is_none() {
-        bail!(
-            "config 'IBX_IMAGE_PLATFORM' is not set \
-             (add it to your config file or pass --platform)"
-        );
-    }
-
-    // Resolve the list of registries. The CLI `--registry` flag is repeatable
-    // and/or comma-separated, and takes precedence over the comma-separated
-    // `IBX_REGISTRY` config value. Each entry is split on commas, trimmed, and
-    // empty segments are skipped.
-    let mut registries: Vec<String> = Vec::new();
-    if !opts.registry.is_empty() {
-        for r in &opts.registry {
-            for part in r.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                registries.push(part.to_string());
-            }
+    // The CLI `--registry` flag is repeatable and/or comma-separated and beats
+    // the comma-separated `IBX_REGISTRY` config value — even when the flag
+    // carries nothing usable, it still wins. No registry at all means the image
+    // only ever exists on the local daemon.
+    let registries = if !opts.registry.is_empty() {
+        Sourced {
+            value: split_list(opts.registry.iter().map(String::as_str)),
+            source: "--registry".to_string(),
         }
     } else if let Some(reg) = cfg.get_owned("IBX_REGISTRY") {
-        for part in reg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            registries.push(part.to_string());
+        Sourced {
+            value: split_list([reg.as_str()]),
+            source: "config".to_string(),
         }
-    }
+    } else {
+        Sourced {
+            value: Vec::new(),
+            source: "default: local daemon".to_string(),
+        }
+    };
 
     // Organization / namespace: the CLI `--org` flag wins over `IBX_ORG`.
-    // Joined as `[registry/][org/]name` when building a tag base.
-    let org = opts.org.clone().or_else(|| cfg.get_owned("IBX_ORG"));
+    let org = match &opts.org {
+        Some(o) => Sourced {
+            value: Some(o.clone()),
+            source: "--org".to_string(),
+        },
+        None => Sourced::from_config(cfg.get_owned("IBX_ORG")),
+    };
+
+    let (tags, tag_source) = resolve_tags(opts);
+    let tags = Sourced {
+        value: tags,
+        source: tag_source,
+    };
 
     // One tag base per registry; the org namespace is inserted between the
     // registry and the image name when present. Fall back to `org/name` (or the
     // bare image name) when no registry is configured (local load / tar builds).
-    let tag_bases: Vec<String> = if registries.is_empty() {
-        match &org {
+    let bases = match &name.value {
+        // Without an image name there is nothing to derive a reference from;
+        // the build itself fails on the missing name.
+        None => Vec::new(),
+        Some(app_name) if registries.value.is_empty() => match &org.value {
             Some(o) => vec![format!(
                 "{}/{}",
                 o.trim_start_matches('/').trim_end_matches('/'),
                 app_name
             )],
             None => vec![app_name.clone()],
-        }
-    } else {
-        registries
+        },
+        Some(app_name) => registries
+            .value
             .iter()
             .map(|reg| {
                 let mut base = reg.trim_end_matches('/').to_string();
-                if let Some(o) = &org {
+                if let Some(o) = &org.value {
                     let o = o.trim_start_matches('/').trim_end_matches('/');
                     if !o.is_empty() {
                         base = format!("{}/{}", base, o);
@@ -494,16 +717,64 @@ pub fn build_buildx_cmd(
                 }
                 format!("{}/{}", base, app_name)
             })
-            .collect()
+            .collect(),
     };
 
-    let tags = resolve_tags(opts);
-    let primary_ref = format!("{}:{}", tag_bases[0], tags[0]);
     // Cross product of tag bases × tags (e.g. every pushed ref).
-    let tag_refs: Vec<String> = tag_bases
+    let refs = bases
         .iter()
-        .flat_map(|base| tags.iter().map(move |t| format!("{}:{}", base, t)))
+        .flat_map(|base| tags.value.iter().map(move |t| format!("{}:{}", base, t)))
         .collect();
+
+    ResolvedBuild {
+        name,
+        registries,
+        org,
+        tags,
+        platform,
+        bases,
+        refs,
+    }
+}
+
+/// Assemble (but do not execute) the `docker buildx build` command for `mode`.
+///
+/// Returns the constructed [`Command`] plus the primary image reference. This is
+/// the shared core used by both [`buildx_build`] (which executes) and
+/// [`preview_build`] (dry-run of every output mode). Platform is required for
+/// push/tar, matching the real build contract. Every parameter comes from
+/// [`resolve`], which is also what `ibx doctor` prints.
+pub fn build_buildx_cmd(
+    opts: &BuildOpts,
+    mode: BuildMode,
+    tar_path: &Path,
+) -> Result<(Command, String, Vec<String>)> {
+    let resolved = resolve(opts, mode);
+    if resolved.name.value.is_none() {
+        bail!(
+            "required config 'IBX_IMAGE_NAME' is not set \
+                 (add it to your config file or pass --name)"
+        );
+    }
+
+    // Platform is required for push/tar, optional for local load builds.
+    let platform = resolved.platform.value;
+    if !matches!(mode, BuildMode::Load) && platform.is_none() {
+        bail!(
+            "config 'IBX_IMAGE_PLATFORM' is not set \
+             (add it to your config file or pass --platform)"
+        );
+    }
+
+    let bases = resolved.bases;
+    let tags = resolved.tags.value;
+    // Nothing to name the image with (`--tag ,`, an empty IBX_IMAGE_TAG, ...).
+    // Without this guard the primary ref below indexes into an empty list.
+    if tags.is_empty() {
+        bail!("no image tag resolved: every --tag / IBX_IMAGE_TAG value was empty");
+    }
+    let primary_ref = format!("{}:{}", bases[0], tags[0]);
+    let tag_refs = resolved.refs;
 
     // The build command contains only parameters the user passes on the CLI
     // (or via the `.ibx` config -> explicit `--build-arg`). ibx does not inject
@@ -512,7 +783,7 @@ pub fn build_buildx_cmd(
     let mut cmd = Command::new("docker");
     cmd.arg("buildx").arg("build");
 
-    for base in &tag_bases {
+    for base in &bases {
         for t in &tags {
             cmd.arg("-t").arg(format!("{}:{}", base, t));
         }
@@ -571,12 +842,11 @@ pub fn build_buildx_cmd(
     }
 
     if matches!(mode, BuildMode::Push | BuildMode::Tar) {
-        let plat = platform.ok_or_else(|| {
-            anyhow!(
-                "a target platform is required (use --platform or set IBX_IMAGE_PLATFORM)"
-            )
+        // Borrowed, not moved: the tar exporter below reads the platform too.
+        let plat = platform.as_deref().ok_or_else(|| {
+            anyhow!("a target platform is required (use --platform or set IBX_IMAGE_PLATFORM)")
         })?;
-        cmd.arg("--platform").arg(&plat);
+        cmd.arg("--platform").arg(plat);
     } else if let Some(plat) = &platform {
         // Honor an explicit platform for local load builds too.
         cmd.arg("--platform").arg(plat);
@@ -621,7 +891,7 @@ pub fn build_buildx_cmd(
         }
         BuildMode::Tar => {
             cmd.arg("--output")
-                .arg(format!("type=docker,dest={}", tar_path.display()));
+                .arg(tar_output(platform.as_deref(), tar_path));
         }
     }
 
@@ -630,9 +900,43 @@ pub fn build_buildx_cmd(
     Ok((cmd, primary_ref, tag_refs))
 }
 
+/// Shown whenever a tar goes out as an OCI layout, by the real build and by the
+/// preview alike.
+const OCI_EXPORT_TIP: &str = "multi-platform tar: buildx has no docker exporter for a \
+    manifest list, so this is an OCI layout — `docker load` cannot read it, use \
+    `podman load -i` or `ctr images import --all-platforms`";
+
+/// The `--output` spec for a tar export.
+///
+/// `type=docker` is the `docker load`-able tarball, but buildx refuses it for a
+/// manifest list ("docker exporter does not support exporting manifest lists, use
+/// the oci exporter instead"), which was every `ibx tar` run against the
+/// multi-platform `IBX_IMAGE_PLATFORM` that `ibx init` writes. A multi-platform
+/// export therefore becomes an OCI layout: the same tar, different readers.
+fn tar_output(platform: Option<&str>, tar_path: &Path) -> String {
+    let exporter = match platform
+        .map(|p| p.split(',').filter(|s| !s.trim().is_empty()).count())
+        .unwrap_or(0)
+    {
+        0..=1 => "docker",
+        _ => "oci",
+    };
+    format!("type={},dest={}", exporter, tar_path.display())
+}
+
+/// Whether an assembled build exports through the OCI exporter, read back from
+/// the command itself so the explanation cannot disagree with what runs.
+fn exports_oci(cmd: &Command) -> bool {
+    cmd.get_args()
+        .any(|a| a.to_string_lossy().starts_with("type=oci,"))
+}
+
 /// Run a docker buildx build for the given mode. Returns the primary image ref.
 pub fn buildx_build(opts: &BuildOpts, mode: BuildMode, tar_path: &Path) -> Result<String> {
     let (mut cmd, primary_ref, tag_refs) = build_buildx_cmd(opts, mode, tar_path)?;
+    if exports_oci(&cmd) {
+        logger::tip(OCI_EXPORT_TIP);
+    }
 
     if opts.dry_run {
         logger::info("Dry run — the following command would be executed:");
@@ -692,6 +996,9 @@ pub fn preview_build(opts: &BuildOpts, default_tar: &Path) -> Result<()> {
             Ok((cmd, primary_ref, _tag_refs)) => {
                 logger::info(&format!("Would {}:", label));
                 println!("  {}", render_cmd(&cmd));
+                if exports_oci(&cmd) {
+                    logger::tip(OCI_EXPORT_TIP);
+                }
                 logger::tip(&format!("primary ref: {}", primary_ref));
                 println!();
             }
@@ -706,29 +1013,65 @@ pub fn preview_build(opts: &BuildOpts, default_tar: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Render a `Command` as a copy-pasteable shell string (best effort).
+/// Render a `Command` as a shell string that reproduces it when pasted.
 pub fn render_cmd(cmd: &Command) -> String {
-    let mut parts = vec![cmd.get_program().to_string_lossy().to_string()];
+    let mut parts = vec![shell_arg(&cmd.get_program().to_string_lossy())];
     for a in cmd.get_args() {
-        let s = a.to_string_lossy();
-        if s.contains(' ') || s.contains('=') && s.contains(',') {
-            parts.push(format!("'{}'", s));
-        } else {
-            parts.push(s.to_string());
-        }
+        parts.push(shell_arg(&a.to_string_lossy()));
     }
     parts.join(" ")
 }
 
-/// `docker run --rm <image> [args...]`
-pub fn docker_run(image: &str, args: &[String]) -> Result<()> {
+/// Quote one argument for the rendering above unless every character of it is
+/// innocent in a POSIX shell.
+///
+/// Anything else has to be quoted to mean the same thing twice: a `*` would be
+/// globbed, a `$` expanded, a leading `~` replaced by the home directory — none
+/// of which happens to the argument ibx hands docker, so quoting is the faithful
+/// rendering there too.
+fn shell_arg(arg: &str) -> String {
+    let safe = |c: char| {
+        matches!(c,
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' | '/' | ':' | '='
+            | ',' | '+' | '@' | '%'
+        )
+    };
+    if !arg.is_empty() && arg.chars().all(safe) {
+        arg.to_string()
+    } else {
+        // Close the quote, insert an escaped one, reopen: `it's` -> `'it'\''s'`.
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Assemble `docker run --rm [args...] <image>`.
+///
+/// The pass-through args go before the image name because that is where
+/// `docker run` reads its own options: everything after the image becomes the
+/// command of the container, so an `--env` rendered there is an executable
+/// docker cannot find.
+fn run_cmd(image: &str, args: &[String]) -> Command {
     let mut cmd = Command::new("docker");
-    cmd.arg("run").arg("--rm").arg(image).args(args);
+    cmd.arg("run").arg("--rm").args(args).arg(image);
+    cmd
+}
+
+/// `docker run --rm [args...] <image>`
+pub fn docker_run(image: &str, args: &[String]) -> Result<()> {
+    let mut cmd = run_cmd(image, args);
     logger::info(&format!("Running: {}", render_cmd(&cmd)));
     let status = cmd.status().context("failed to spawn `docker run`")?;
     if !status.success() {
         bail!("docker run exited with status: {}", status);
     }
+    Ok(())
+}
+
+/// Preview the `docker run` command `ibx run` executes after the build, so a
+/// dry run also shows the args passed after `--`.
+pub fn preview_run(image: &str, args: &[String]) -> Result<()> {
+    logger::info("Dry run — the built image would then be run as:");
+    println!("{}", render_cmd(&run_cmd(image, args)));
     Ok(())
 }
 
@@ -885,4 +1228,218 @@ pub fn scan(image: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{glob_match, tags_for_branch};
+
+    #[test]
+    fn exact_name_beats_glob_and_catch_all() {
+        let spec = "main=latest,develop=dev,feature/*=preview,*=snapshot";
+        assert_eq!(tags_for_branch("main", spec), vec!["latest".to_string()]);
+        assert_eq!(tags_for_branch("develop", spec), vec!["dev".to_string()]);
+        assert_eq!(
+            tags_for_branch("feature/login", spec),
+            vec!["preview".to_string()]
+        );
+        // A git-flow-free branch falls through to the catch-all.
+        assert_eq!(tags_for_branch("spike", spec), vec!["snapshot".to_string()]);
+    }
+
+    #[test]
+    fn longer_glob_outranks_shorter_glob() {
+        let spec = "release/*=rc,release/1.*=canary,*=snapshot";
+        assert_eq!(
+            tags_for_branch("release/1.2.0", spec),
+            vec!["canary".to_string()]
+        );
+        assert_eq!(
+            tags_for_branch("release/2.0.0", spec),
+            vec!["rc".to_string()]
+        );
+    }
+
+    #[test]
+    fn catch_all_only_applies_when_nothing_else_matches() {
+        // `*` scores zero, so any literal match clears it.
+        let spec = "*=snapshot,main=latest";
+        assert_eq!(tags_for_branch("main", spec), vec!["latest".to_string()]);
+        // Several equally specific entries all apply.
+        let spec = "main=latest,MAIN=latest2";
+        assert!(tags_for_branch("main", spec).contains(&"latest".to_string()));
+    }
+
+    #[test]
+    fn both_spellings_of_a_slashed_branch_match() {
+        // Patterns are matched against the raw ref and its docker-safe form,
+        // so `feature/login=...` and `feature-login=...` are equivalent.
+        let expected = vec!["preview".to_string()];
+        assert_eq!(
+            tags_for_branch("feature/login", "feature/login=preview"),
+            expected
+        );
+        assert_eq!(
+            tags_for_branch("feature/login", "feature-login=preview"),
+            expected
+        );
+        // And the dashed pattern still matches a branch reported sanitized.
+        assert_eq!(tags_for_branch("feature/x", "feature-x=preview"), expected);
+    }
+
+    #[test]
+    fn unmatched_branch_has_no_tags() {
+        assert!(tags_for_branch("topic", "main=latest").is_empty());
+        // Malformed entries (no `=`, empty tag) are ignored.
+        assert!(tags_for_branch("topic", "main,main=").is_empty());
+    }
+
+    /// `ibx tar` used to ask for the docker exporter even for a manifest list,
+    /// which buildx rejects before the build even starts.
+    #[test]
+    fn a_multi_platform_tar_exports_as_oci() {
+        let tar = std::path::Path::new("app.tar");
+        assert_eq!(
+            super::tar_output(None, tar),
+            "type=docker,dest=app.tar".to_string()
+        );
+        assert_eq!(
+            super::tar_output(Some("linux/amd64"), tar),
+            "type=docker,dest=app.tar".to_string()
+        );
+        // A trailing separator is not a second platform.
+        assert_eq!(
+            super::tar_output(Some("linux/amd64,"), tar),
+            "type=docker,dest=app.tar".to_string()
+        );
+        assert_eq!(
+            super::tar_output(Some("linux/amd64,linux/arm64"), tar),
+            "type=oci,dest=app.tar".to_string()
+        );
+    }
+
+    /// The dry-run rendering is meant to be pasted back into a shell, so values
+    /// the shell would interpret have to survive the round trip.
+    #[test]
+    fn rendered_commands_reproduce_their_arguments() {
+        use std::process::Command;
+
+        let mut cmd = Command::new("docker");
+        cmd.args(["buildx", "build", "-t", "svc:latest", "--platform"]);
+        cmd.arg("linux/amd64,linux/arm64")
+            .arg("--build-arg")
+            .arg("GREETING=hello world")
+            .arg("--label")
+            .arg("ci.job=nightly")
+            .arg("--secret")
+            .arg("id=token,src=secrets/*.env")
+            .arg("--build-arg")
+            .arg("MSG=it's here");
+        assert_eq!(
+            super::render_cmd(&cmd),
+            "docker buildx build -t svc:latest --platform linux/amd64,linux/arm64 \
+             --build-arg 'GREETING=hello world' --label ci.job=nightly \
+             --secret 'id=token,src=secrets/*.env' --build-arg 'MSG=it'\\''s here'"
+        );
+    }
+
+    /// What follows `ibx run --` configures the container, so it has to reach
+    /// `docker run` before the image name: after it those same arguments are
+    /// the command to execute, which is how `-- --env FOO=bar` ended up as
+    /// `exec: "--env": executable file not found`.
+    #[test]
+    fn run_options_precede_the_image() {
+        let args = [
+            "-p".to_string(),
+            "8080:80".to_string(),
+            "--env".to_string(),
+            "FOO=a b".to_string(),
+        ];
+        assert_eq!(
+            super::render_cmd(&super::run_cmd("svc:1", &args)),
+            "docker run --rm -p 8080:80 --env 'FOO=a b' svc:1"
+        );
+        assert_eq!(
+            super::render_cmd(&super::run_cmd("svc:1", &[])),
+            "docker run --rm svc:1"
+        );
+    }
+
+    #[test]
+    fn separators_only_tags_resolve_to_none() {
+        // `--tag ,` and `--tag ' '` are accepted by clap and filtered out as
+        // empty segments, which used to index-panic when the build was built.
+        let opts = super::BuildOpts {
+            tag: vec![",".to_string(), " ".to_string()],
+            ..Default::default()
+        };
+        assert!(super::resolve_tags(&opts).0.is_empty());
+    }
+
+    /// What `ibx doctor` reports has to be what the build runs with, and a
+    /// resolved value has to name the flag that produced it.
+    #[test]
+    fn cli_options_are_what_a_build_resolves_to() {
+        let opts = super::BuildOpts {
+            name: Some("my-svc".to_string()),
+            tag: vec!["v2,v3".to_string()],
+            latest: true,
+            registry: vec!["ghcr.io, docker.io".to_string()],
+            org: Some("me".to_string()),
+            platform: Some("linux/amd64".to_string()),
+            ..Default::default()
+        };
+        let resolved = super::resolve(&opts, super::BuildMode::Push);
+
+        assert_eq!(resolved.name.value.as_deref(), Some("my-svc"));
+        assert_eq!(resolved.name.source, "--name");
+        assert_eq!(
+            resolved.registries.value,
+            vec!["ghcr.io".to_string(), "docker.io".to_string()]
+        );
+        assert_eq!(resolved.registries.source, "--registry");
+        assert_eq!(resolved.tags.source, "--tag + --latest");
+        assert_eq!(resolved.platform.source, "--platform");
+        // Every registry x every tag, in `-t` order.
+        assert_eq!(
+            resolved.refs,
+            vec![
+                "ghcr.io/me/my-svc:v2",
+                "ghcr.io/me/my-svc:v3",
+                "ghcr.io/me/my-svc:latest",
+                "docker.io/me/my-svc:v2",
+                "docker.io/me/my-svc:v3",
+                "docker.io/me/my-svc:latest",
+            ]
+        );
+    }
+
+    #[test]
+    fn image_name_sanitizing() {
+        assert_eq!(
+            super::sanitize_image_name("My_Service").as_deref(),
+            Some("my-service")
+        );
+        assert_eq!(super::sanitize_image_name("ibx").as_deref(), Some("ibx"));
+        assert_eq!(
+            super::sanitize_image_name("a  b//c").as_deref(),
+            Some("a-b-c")
+        );
+        assert_eq!(super::sanitize_image_name("  ").as_deref(), None);
+        assert_eq!(super::sanitize_image_name("...").as_deref(), None);
+    }
+
+    #[test]
+    fn glob_semantics() {
+        assert!(glob_match("feature/*", "feature/login"));
+        assert!(glob_match("*", "anything/at/all"));
+        assert!(glob_match("release/1.*", "release/1.2.0"));
+        assert!(!glob_match("release/1.*", "release/2.0.0"));
+        // Without a trailing `*` the pattern must match the whole name.
+        assert!(!glob_match("feature/", "feature/login"));
+        assert!(!glob_match("main", "main2"));
+        assert!(glob_match("main", "main"));
+        // `**` behaves like `*`.
+        assert!(glob_match("hotfix/**", "hotfix/a/b"));
+    }
 }

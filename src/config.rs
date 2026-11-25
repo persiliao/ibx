@@ -3,7 +3,7 @@
 //! The config is searched with the same priority as the original shell helper:
 //! 1. `${PWD}/<name>`            (current working directory)
 //! 2. `<exe_dir>/<name>`         (directory of the `ibx` executable)
-//! 3. `${HOME}/<name>`           (user home)
+//! 3. `${HOME}/<name>`           (user home; `${USERPROFILE}` on Windows)
 //!
 //! where `<name>` defaults to `.ibx` but can be overridden through the
 //! `IBX_CONFIG` environment variable (a bare name is searched in the three
@@ -19,6 +19,14 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+
+/// The user home directory, or `None` when the platform exposes neither
+/// `$HOME` (Unix) nor `$USERPROFILE` (Windows).
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
 
 /// The configuration file name, overridable via the `IBX_CONFIG` environment
 /// variable. Only the file name is overridable; the search directories stay the
@@ -44,8 +52,8 @@ pub fn find_config() -> Option<PathBuf> {
                 candidates.push(parent.join(&name));
             }
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            candidates.push(PathBuf::from(home).join(&name));
+        if let Some(home) = home_dir() {
+            candidates.push(home.join(&name));
         }
     }
 
@@ -117,7 +125,14 @@ pub fn load_config() -> &'static Config {
 fn parse_env_file(path: &Path) -> Result<HashMap<String, String>> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config file: {}", path.display()))?;
+    Ok(parse_env_lines(&content))
+}
 
+/// Parse the `KEY=VALUE` body of a config file.
+///
+/// Split out of [`parse_env_file`] so callers (and tests) can parse a string
+/// without a file on disk.
+fn parse_env_lines(content: &str) -> HashMap<String, String> {
     let mut vars = HashMap::new();
     for raw in content.lines() {
         let line = raw.trim();
@@ -132,13 +147,56 @@ fn parse_env_file(path: &Path) -> Result<HashMap<String, String>> {
                 continue;
             }
             let mut val = v.trim();
-            if (val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\''))
+            // Strip one layer of matching quotes. A lone quote is both the first
+            // and the last character of the value, so a pair takes two of them:
+            // without the length check `KEY="` sliced past the end and panicked.
+            if val.len() > 1
+                && ((val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\'')))
             {
-                val = &val[1..val.len().saturating_sub(1)];
+                val = &val[1..val.len() - 1];
             }
             vars.insert(key.to_string(), val.to_string());
         }
     }
-    Ok(vars)
+    vars
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_env_lines;
+
+    /// `ibx init` emits most keys commented out; none of those may leak into
+    /// the parsed config, and the active ones must survive intact.
+    #[test]
+    fn init_template_parses_to_exactly_its_active_keys() {
+        let template = crate::commands::init_template("my-svc", "2026-11-16 12:00:00");
+        let vars = parse_env_lines(&template);
+        let mut keys: Vec<&str> = vars.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["IBX_IMAGE_NAME", "IBX_IMAGE_PLATFORM", "IBX_IMAGE_TAG",]
+        );
+        assert_eq!(vars["IBX_IMAGE_NAME"], "my-svc");
+        assert_eq!(vars["IBX_IMAGE_TAG"], "latest");
+        assert_eq!(vars["IBX_IMAGE_PLATFORM"], "linux/amd64,linux/arm64");
+    }
+
+    #[test]
+    fn parser_basics() {
+        let vars = parse_env_lines(
+            "# comment\n\nexport A=1\nB=\"2\"\nC='3'\nD=a, b\nnot_a_pair\nE=\"\nF='\nG=\"\"\n",
+        );
+        assert_eq!(vars["A"], "1");
+        assert_eq!(vars["B"], "2");
+        assert_eq!(vars["C"], "3");
+        assert_eq!(vars["D"], "a, b");
+        // An unterminated quote stays part of the value.
+        assert_eq!(vars["E"], "\"");
+        assert_eq!(vars["F"], "'");
+        // An empty pair of quotes stays empty.
+        assert_eq!(vars["G"], "");
+        assert_eq!(vars.len(), 7);
+    }
 }
