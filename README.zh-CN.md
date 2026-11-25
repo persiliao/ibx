@@ -275,14 +275,15 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `promote`| — | 拉取镜像、重新打标签并推送到另一引用 |
 | `scan`   | — | 扫描镜像漏洞（`docker scout`） |
 | `init`   | — | 生成 `.ibx` 配置文件 |
-| `doctor` | — | 检查 Docker / buildx / 配置健康度 |
+| `doctor` | — | 检查 Docker / buildx / 配置健康度，并列出构建真正使用的参数 |
 | `config` | `user` / `daemon` / `all` | Docker 主机配置助手：`ibx config user`（仅 Linux）把当前用户加入 `docker` 组；`ibx config daemon` 修改常用 daemon 参数（`--registry-mirror`、`--insecure-registry`、`--data-root`、`--log-driver`、`--log-max-size`、`--log-max-file`、`--dns`、`--storage-driver`、`--cgroup-driver`），支持 **Linux、macOS 与 Windows** —— Linux 改 `/etc/docker/daemon.json`，macOS/Windows 改 Docker Desktop 的 `settings.json`；`ibx config`（不带子命令）两者都执行 |
 | `completions` | — | 安装 shell 补全脚本（自动识别 `$SHELL`；`--print` 输出到标准输出） |
 | `compose` | `c` | 依据 `.ibx` 生成最佳实践的 `docker-compose.yml`，并一键更新/重建服务（`init` / `up` / `down`；默认 `up`） |
 | `help`   | — | 查看帮助（也可用 `--help`） |
 
 `build` / `push` / `tar` / `run` / `test` 会先执行一次只读的 `doctor` 预检，环境不健康就中止，
-因此连不构建任何东西的 `ibx test` 也需要一个可访问的 Docker daemon。
+因此连不构建任何东西的 `ibx test` 也需要一个可访问的 Docker daemon。这次预检同时会列出构建
+真正使用的参数（见[查看构建真正使用的参数](#查看构建真正使用的参数)）。
 
 命令组（`builder`、`compose`、`config`）的选项写在子命令前后都可以：`ibx compose --file prod.yml up`
 等价于 `ibx compose up -f prod.yml`；两处都写时以子命令后面的为准。
@@ -546,6 +547,36 @@ compose 专属配置项（均可选）：
 | `IBX_IMAGE_TAG_BRANCH` | 否 | — | 按 git 分支决定标签：逗号分隔的 `<pattern>=<tag>` 条目，支持 `*` 通配，最具体的匹配优先，`*` 为兜底；命中时取代 `IBX_IMAGE_TAG`，仍可被 `--tag` 覆盖（见[按分支设置镜像标签](#按分支设置镜像标签)） |
 | `IBX_IMAGE_PLATFORM` | push/tar | — | 如 `linux/amd64`；**`ibx build` 会忽略它**（该模式默认使用本机架构，除非显式传 `--platform`） |
 
+### 查看构建真正使用的参数
+
+`ibx doctor`（以及 `build` / `push` / `tar` / `run` / `test` 先跑的同一次预检）会把配置文件
+与 CLI 参数、分支映射、ibx 默认值一起解析，然后并列展示每一项的两端结果：
+
+```
+$ ibx build --tag v9 --registry ghcr.io
+[SUCCESS] Docker daemon is running
+[SUCCESS] Docker Buildx is available
+[SUCCESS] Config file found: .ibx
+[INFO] Effective parameters:
+  parameter           config                   effective    source
+  IBX_IMAGE_NAME      my-svc                   my-svc       config
+* IBX_REGISTRY        docker.io                ghcr.io      --registry
+  IBX_ORG             persiliao                persiliao    config
+* IBX_IMAGE_TAG       latest                   v9           --tag
+* IBX_IMAGE_PLATFORM  linux/amd64,linux/arm64  linux/arm64  host arch (`ibx build` ignores IBX_IMAGE_PLATFORM)
+[TIP] Not used by the build: IBX_COMPOSE_CPU, IBX_COMPOSE_PORTS
+
+[SUCCESS] All checks passed!
+[INFO] Target image:
+  ghcr.io/persiliao/my-svc:v9
+```
+
+`config` 列是 `.ibx` 文件里写的值，`effective` 列是最终交给 `docker buildx` 的值。以 `*`
+开头的行表示两者不一致 —— 某个命令行参数胜出、分支映射取代了 `IBX_IMAGE_TAG`，或者根本没
+配置而由 ibx 默认值补齐 —— `source` 列写明最终生效的是谁。这张表取自拼装构建命令时所用的
+同一套解析逻辑，因此不会与真正执行的命令有出入；`ibx test` 则会直接打印拼装好的
+`docker buildx build` 命令。
+
 ### 按分支设置镜像标签
 
 `IBX_IMAGE_TAG_BRANCH` 从当前 git 分支推导标签，于是一份配置即可覆盖整套
@@ -564,7 +595,7 @@ IBX_IMAGE_TAG_BRANCH=main=latest,develop=dev,release/*=rc,feature/*=preview,*=sn
 
 标签的解析顺序是：`--tag`、分支映射、`IBX_IMAGE_TAG`、当天日期
 （`YYYYMMDD`）。没有任何条目命中的分支 —— 以及不在 git 仓库里的构建 —— 仍使用
-`IBX_IMAGE_TAG`。`ibx doctor` 会打印当前分支解析出的标签。
+`IBX_IMAGE_TAG`。`ibx doctor` 的参数表会在 `source` 列标出当前分支命中的条目。
 
 `--latest`、`--tag-sha`、`--tag-branch` 与 `--git` 依然会在映射结果之上追加各自
 的额外标签。

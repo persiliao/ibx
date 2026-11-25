@@ -288,7 +288,7 @@ ibx tar ./my-svc.tar --platform linux/amd64
 | `promote`| — | Pull an image, retag it, and push to another reference |
 | `scan`   | — | Scan an image for vulnerabilities (`docker scout`) |
 | `init`   | — | Write a `.ibx` configuration file |
-| `doctor` | — | Check Docker / buildx / config health |
+| `doctor` | — | Check Docker / buildx / config health, and print the parameters a build will really use |
 | `config` | `user` / `daemon` / `all` | Host configuration helpers: `ibx config user` (Linux only) adds the current user to the `docker` group; `ibx config daemon` edits common daemon params (`--registry-mirror`, `--insecure-registry`, `--data-root`, `--log-driver`, `--log-max-size`, `--log-max-file`, `--dns`, `--storage-driver`, `--cgroup-driver`) on **Linux, macOS and Windows** — Linux uses `/etc/docker/daemon.json`, macOS/Windows edit Docker Desktop `settings.json`; `ibx config` (no sub) runs both |
 | `completions` | — | Install a shell completion script (auto-detects `$SHELL`; `--print` to stdout) |
 | `compose` | `c` | Generate a best-practice `docker-compose.yml` from `.ibx` and one-click update/recreate the service (`init` / `up` / `down`; `up` is the default) |
@@ -296,7 +296,9 @@ ibx tar ./my-svc.tar --platform linux/amd64
 
 `build` / `push` / `tar` / `run` / `test` run the read-only `doctor` check first
 and abort if the environment is not healthy, so even `ibx test` — which builds
-nothing — needs a reachable Docker daemon.
+nothing — needs a reachable Docker daemon. That check also prints the parameters
+the build will really use
+(see [Seeing what a build will really use](#seeing-what-a-build-will-really-use)).
 
 For the command groups (`builder`, `compose`, `config`) options may be written on
 either side of the subcommand: `ibx compose --file prod.yml up` is
@@ -576,6 +578,38 @@ Variables understood:
 | `IBX_IMAGE_TAG_BRANCH` | no | — | Tags by git branch: comma-separated `<pattern>=<tag>` entries with `*` globs, most specific match first, `*` as catch-all; replaces `IBX_IMAGE_TAG` on a match, still overridden by `--tag` (see [Per-branch image tags](#per-branch-image-tags)) |
 | `IBX_IMAGE_PLATFORM` | push/tar | — | e.g. `linux/amd64`; **ignored by `ibx build`** (which targets the host's native arch unless `--platform` is given) |
 
+### Seeing what a build will really use
+
+`ibx doctor` — and the same pre-flight that `build` / `push` / `tar` / `run` /
+`test` run first — resolves the config file against your CLI flags, the branch
+mapping, and the ibx defaults, then shows both sides of every decision:
+
+```
+$ ibx build --tag v9 --registry ghcr.io
+[SUCCESS] Docker daemon is running
+[SUCCESS] Docker Buildx is available
+[SUCCESS] Config file found: .ibx
+[INFO] Effective parameters:
+  parameter           config                   effective    source
+  IBX_IMAGE_NAME      my-svc                   my-svc       config
+* IBX_REGISTRY        docker.io                ghcr.io      --registry
+  IBX_ORG             persiliao                persiliao    config
+* IBX_IMAGE_TAG       latest                   v9           --tag
+* IBX_IMAGE_PLATFORM  linux/amd64,linux/arm64  linux/arm64  host arch (`ibx build` ignores IBX_IMAGE_PLATFORM)
+[TIP] Not used by the build: IBX_COMPOSE_CPU, IBX_COMPOSE_PORTS
+
+[SUCCESS] All checks passed!
+[INFO] Target image:
+  ghcr.io/persiliao/my-svc:v9
+```
+
+The `config` column is what the `.ibx` file says; the `effective` column is what
+reaches `docker buildx`. A row prefixed with `*` is one where the two differ — a
+flag won, the branch mapping replaced the tag, or nothing was configured and an
+ibx default filled the gap — and `source` names the winner. The table is built
+from the very resolution that assembles the build, so it cannot disagree with
+what runs; `ibx test` prints the assembled `docker buildx build` command itself.
+
 ### Per-branch image tags
 
 `IBX_IMAGE_TAG_BRANCH` derives the tag from the current git branch, so one
@@ -596,8 +630,8 @@ Patterns are matched against the raw ref *and* its docker-safe `-` form, so
 
 Tags resolve in this order: `--tag`, the branch mapping, `IBX_IMAGE_TAG`,
 today's date (`YYYYMMDD`). A branch with no entry — and a build outside a git
-repository — keeps using `IBX_IMAGE_TAG`. `ibx doctor` prints the tag the current
-branch resolves to.
+repository — keeps using `IBX_IMAGE_TAG`. The `ibx doctor` table names the entry
+the current branch resolved to in its `source` column.
 
 `--latest`, `--tag-sha`, `--tag-branch` and `--git` still add their extra tags on
 top of whatever the mapping produced.

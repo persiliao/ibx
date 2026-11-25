@@ -69,15 +69,14 @@ fn to_opts(a: &BuildArgs) -> docker::BuildOpts {
     }
 }
 
-/// Verify the Docker / buildx environment. Returns `Err` when any check fails.
+/// Verify the Docker / buildx environment and report the parameters the next
+/// build will actually run with. Returns `Err` when any check fails.
 ///
-/// `image_name` is the name supplied via `--name` (if any); when present it
-/// satisfies the image-name requirement so a config file is not mandatory.
-///
-/// `image_tag` is the tag supplied via `--tag` (if any). When present it is
-/// reported as the target tag and takes precedence over the `IBX_IMAGE_TAG`
-/// config value — matching the actual build resolution.
-pub fn doctor(image_name: Option<&str>, image_tag: Option<&str>) -> Result<()> {
+/// `args` and `mode` are the pending build's options when this runs as the
+/// pre-flight of `build`/`push`/`tar`/`run`/`test`, so a `--flag` shows up as
+/// what it changes; plain `ibx doctor` passes `None` and reports the config
+/// file plus the defaults a build would fall back to.
+pub fn doctor(args: Option<&BuildArgs>, mode: docker::BuildMode) -> Result<()> {
     logger::info("Checking Docker environment...");
 
     let mut ok = true;
@@ -105,48 +104,15 @@ pub fn doctor(image_name: Option<&str>, image_tag: Option<&str>) -> Result<()> {
         }
     }
 
-    // Print every parameter currently loaded from the .ibx file so the user can
-    // verify exactly what `ibx` will use. Ordered by config priority
-    // (registry -> org -> image name -> tag -> platform), with any other
-    // parameters following in alphabetical order for stable, scannable output.
-    if cfg.path.is_some() {
-        if cfg.vars.is_empty() {
-            logger::info("Config file contains no parameters");
-        } else {
-            logger::info(&format!("Config parameters ({}):", cfg.vars.len()));
-            let priority = [
-                "IBX_REGISTRY",
-                "IBX_ORG",
-                "IBX_IMAGE_NAME",
-                "IBX_IMAGE_TAG",
-                "IBX_IMAGE_PLATFORM",
-            ];
-            let mut keys: Vec<&String> = cfg.vars.keys().collect();
-            keys.sort_by(|a, b| {
-                let pa = priority.iter().position(|p| p == a);
-                let pb = priority.iter().position(|p| p == b);
-                match (pa, pb) {
-                    (Some(x), Some(y)) => x.cmp(&y),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => a.cmp(b),
-                }
-            });
-            for k in keys {
-                logger::info(&format!("  {} = {}", k, cfg.vars[k]));
-            }
-        }
-    }
+    // Resolved by the very function that assembles `docker buildx build`, so
+    // the table below is the build, not a re-reading of the config file.
+    let opts = args.map(to_opts).unwrap_or_default();
+    let resolved = docker::resolve(&opts, mode);
+    print_effective_params(&resolved, cfg);
 
-    let mut missing: Vec<&str> = Vec::new();
-    if image_name.is_none() && cfg.get("IBX_IMAGE_NAME").is_none() {
-        missing.push("IBX_IMAGE_NAME");
-    }
-    if !missing.is_empty() {
+    if resolved.name.value.is_none() {
         logger::error("Missing configuration:");
-        for var in &missing {
-            logger::error(&format!("  - {}", var));
-        }
+        logger::error("  - IBX_IMAGE_NAME");
         ok = false;
     }
 
@@ -154,23 +120,178 @@ pub fn doctor(image_name: Option<&str>, image_tag: Option<&str>) -> Result<()> {
 
     if ok {
         logger::success("All checks passed!");
-        let name = image_name
-            .map(str::to_string)
-            .or_else(|| cfg.get_owned("IBX_IMAGE_NAME"))
-            .unwrap_or_default();
-        // Same resolution order as a build: --tag, then the
-        // IBX_IMAGE_TAG_BRANCH mapping for the current branch, then the flat
-        // IBX_IMAGE_TAG value.
-        let tag = image_tag
-            .map(str::to_string)
-            .or_else(|| docker::branch_tags().map(|tags| tags.join(",")))
-            .or_else(|| cfg.get_owned("IBX_IMAGE_TAG"))
-            .unwrap_or_else(|| "<auto>".to_string());
-        logger::info(&format!("Target image: {}:{}", name, tag));
+        print_refs(&resolved);
         Ok(())
     } else {
         logger::error("Some checks failed. Please review the issues above.");
         Err(anyhow!("environment checks failed"))
+    }
+}
+
+/// One line of the parameter table: the config key, what the config file sets,
+/// what the build will really use, and which layer decided.
+struct ParamRow<'a> {
+    key: &'a str,
+    /// Value written in the config file; `None` when the file leaves it out.
+    file: Option<&'a str>,
+    /// Value handed to `docker buildx`; `None` when nothing supplies one.
+    value: Option<&'a str>,
+    /// The layer `value` came from.
+    source: &'a str,
+}
+
+/// View a resolved list as one cell, `None` when the list is empty so the table
+/// shows a placeholder instead of a blank.
+fn present(list: &str) -> Option<&str> {
+    (!list.is_empty()).then_some(list)
+}
+
+/// Shown in a column when neither the config file nor a flag supplies a value.
+const UNSET: &str = "\u{2014}";
+
+/// Longest value shown in a column, so one stray long value cannot wrap the
+/// table and destroy the comparison.
+const MAX_CELL: usize = 40;
+
+/// Render `rows` as aligned `config` and `effective` columns.
+///
+/// A row whose effective value is not the file's own value is prefixed with `*`
+/// and its value emphasized. The marker carries the meaning on its own, so the
+/// difference is still visible when the output is piped and colors are off.
+fn render_param_table(rows: &[ParamRow]) -> String {
+    let clipped = |v: &str| match v.char_indices().nth(MAX_CELL) {
+        Some((idx, _)) => format!("{}\u{2026}", &v[..idx]),
+        None => v.to_string(),
+    };
+    let cell = |v: Option<&str>| v.map_or_else(|| UNSET.to_string(), clipped);
+    let width = |cells: &[String], heading: &str| {
+        cells
+            .iter()
+            .map(|c| c.chars().count())
+            .chain([heading.chars().count()])
+            .max()
+            .unwrap_or(0)
+    };
+
+    let keys: Vec<String> = rows.iter().map(|r| r.key.to_string()).collect();
+    let files: Vec<String> = rows.iter().map(|r| cell(r.file)).collect();
+    let values: Vec<String> = rows.iter().map(|r| cell(r.value)).collect();
+    let (kw, fw, vw) = (
+        width(&keys, "parameter"),
+        width(&files, "config"),
+        width(&values, "effective"),
+    );
+
+    let mut out = logger::dim(&format!(
+        "  {:<kw$}  {:<fw$}  {:<vw$}  source",
+        "parameter",
+        "config",
+        "effective",
+        kw = kw,
+        fw = fw,
+        vw = vw
+    ));
+    out.push('\n');
+
+    for (i, row) in rows.iter().enumerate() {
+        let overridden = row.file != row.value;
+        let mut line = String::from(if overridden { "* " } else { "  " });
+        line.push_str(&format!(
+            "{:<kw$}  {:<fw$}  ",
+            keys[i],
+            files[i],
+            kw = kw,
+            fw = fw
+        ));
+        let value = format!("{:<vw$}", values[i], vw = vw);
+        line.push_str(&if overridden {
+            logger::emphasize(&value)
+        } else {
+            value
+        });
+        line.push_str("  ");
+        line.push_str(&logger::dim(row.source));
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Print the parameter table: for every key the config file can feed into a
+/// build, the value written in the file next to the value the build will use
+/// once CLI flags, the branch mapping, and the ibx defaults have had their say.
+fn print_effective_params(resolved: &docker::ResolvedBuild, cfg: &config::Config) {
+    let joined_registries = resolved.registries.value.join(",");
+    let joined_tags = resolved.tags.value.join(",");
+
+    let rows = [
+        ParamRow {
+            key: "IBX_IMAGE_NAME",
+            file: cfg.get("IBX_IMAGE_NAME").map(String::as_str),
+            value: resolved.name.value.as_deref(),
+            source: &resolved.name.source,
+        },
+        ParamRow {
+            key: "IBX_REGISTRY",
+            file: cfg.get("IBX_REGISTRY").map(String::as_str),
+            value: present(&joined_registries),
+            source: &resolved.registries.source,
+        },
+        ParamRow {
+            key: "IBX_ORG",
+            file: cfg.get("IBX_ORG").map(String::as_str),
+            value: resolved.org.value.as_deref(),
+            source: &resolved.org.source,
+        },
+        ParamRow {
+            key: "IBX_IMAGE_TAG",
+            file: cfg.get("IBX_IMAGE_TAG").map(String::as_str),
+            value: present(&joined_tags),
+            source: &resolved.tags.source,
+        },
+        ParamRow {
+            key: "IBX_IMAGE_PLATFORM",
+            file: cfg.get("IBX_IMAGE_PLATFORM").map(String::as_str),
+            value: resolved.platform.value.as_deref(),
+            source: &resolved.platform.source,
+        },
+    ];
+
+    logger::info("Effective parameters:");
+    print!("{}", render_param_table(&rows));
+
+    // Keys the build never reads — `IBX_COMPOSE_*`, a stale key, a typo — stay
+    // on screen so the file's contents are fully accounted for. The branch
+    // mapping is not one of them: it is the origin of the tag row above.
+    let mut unused: Vec<&str> = cfg
+        .vars
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !rows.iter().any(|r| r.key == *k) && *k != docker::BRANCH_TAG_KEY)
+        .collect();
+    unused.sort_unstable();
+    if !unused.is_empty() {
+        logger::tip(&format!("Not used by the build: {}", unused.join(", ")));
+    }
+}
+
+/// Print the image references the build produces, capped because registries ×
+/// tags grows multiplicatively.
+fn print_refs(resolved: &docker::ResolvedBuild) {
+    const MAX_LISTED: usize = 8;
+    let total = resolved.refs.len();
+    if total == 0 {
+        return;
+    }
+    logger::info(&format!(
+        "Target image{}:",
+        if total == 1 { "" } else { "s" }
+    ));
+    for reference in resolved.refs.iter().take(MAX_LISTED) {
+        println!("  {}", reference);
+    }
+    if total > MAX_LISTED {
+        println!("  \u{2026} and {} more", total - MAX_LISTED);
     }
 }
 
@@ -947,7 +1068,7 @@ fn ensure_zsh_fpath(home: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::docker_group_user;
+    use super::{docker_group_user, render_param_table, ParamRow, UNSET};
 
     /// `ibx config user` runs as root, so the account that needs the group comes
     /// from sudo's environment rather than from `$USER`.
@@ -961,5 +1082,95 @@ mod tests {
         assert_eq!(docker_group_user(None, Some("dev")), "dev".to_string());
         // Neither is usable (minimal service environments).
         assert_eq!(docker_group_user(Some("  "), Some("")), "root".to_string());
+    }
+
+    /// Strip the SGR codes so a test can reason about columns and offsets.
+    fn plain(line: &str) -> String {
+        let mut out = String::new();
+        let mut rest = line;
+        while let Some(idx) = rest.find('\x1b') {
+            out.push_str(&rest[..idx]);
+            rest = match rest[idx..].find('m') {
+                Some(end) => &rest[idx + end + 1..],
+                None => "",
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The table is what `ibx doctor` exists to show: the value written in the
+    /// config file and the value the build really uses side by side, in columns
+    /// that line up, with every row that differs from the file marked.
+    #[test]
+    fn the_parameter_table_compares_config_with_effective() {
+        let rows = [
+            ParamRow {
+                key: "IBX_IMAGE_TAG",
+                file: Some("latest"),
+                value: Some("dev"),
+                source: "branch mapping",
+            },
+            ParamRow {
+                key: "IBX_IMAGE_NAME",
+                file: Some("my-svc"),
+                value: Some("my-svc"),
+                source: "the config file",
+            },
+            ParamRow {
+                key: "IBX_ORG",
+                file: None,
+                value: None,
+                source: "not set",
+            },
+        ];
+        let lines: Vec<String> = render_param_table(&rows).lines().map(plain).collect();
+
+        // Marked: the file says `latest`, the build uses `dev`. Not marked: the
+        // file's own value is what runs.
+        assert!(lines[1].starts_with("* IBX_IMAGE_TAG "), "{}", lines[1]);
+        assert!(lines[2].starts_with("  IBX_IMAGE_NAME "), "{}", lines[2]);
+        // The comparison reads left to right: file value, effective value, why.
+        let row = &lines[1];
+        let (file, value, source) = (
+            row.find("latest").unwrap(),
+            row.find("dev").unwrap(),
+            row.find("branch mapping").unwrap(),
+        );
+        assert!(file < value && value < source, "{}", row);
+        // A key nothing supplies is still a row, with a placeholder cell.
+        assert!(lines[3].contains(UNSET), "{}", lines[3]);
+        assert!(lines[3].ends_with("not set"), "{}", lines[3]);
+
+        // One column layout for the whole table, header included.
+        // Counted in characters: a cell may hold a multi-byte placeholder.
+        let column = |line: &str, text: &str| -> usize {
+            let idx = line.rfind(text).expect("column present");
+            line[..idx].chars().count()
+        };
+        let starts = [
+            column(&lines[0], "source"),
+            column(&lines[1], "branch mapping"),
+            column(&lines[2], "the config file"),
+            column(&lines[3], "not set"),
+        ];
+        assert!(starts.iter().all(|s| *s == starts[0]), "{:?}", starts);
+    }
+
+    /// A long value (several registries, several platforms) must not push the
+    /// source column past the edge of the terminal.
+    #[test]
+    fn long_values_are_cut_short() {
+        let long = "linux/amd64,".repeat(10);
+        let table = render_param_table(&[ParamRow {
+            key: "IBX_IMAGE_PLATFORM",
+            file: Some(&long),
+            value: Some(&long),
+            source: "config",
+        }]);
+        let row = plain(table.lines().nth(1).unwrap());
+        assert!(!row.contains(&long), "{}", row);
+        assert!(row.contains('\u{2026}'), "{}", row);
+        assert!(row.ends_with("config"), "{}", row);
     }
 }
