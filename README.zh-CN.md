@@ -194,8 +194,14 @@ bash、fish，Windows 请用 `ibx completions powershell --print` 自行放置�
 workflow（`.github/workflows/release.yml`），它先把整个矩阵构建通过，再一次性发布：
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0   # 全量构建后发布
+git tag v20261207.1 && git push origin v20261207.1   # 全量构建后发布
 ```
+
+标签就是版本号。workflow 在编译前把它写进每一个二进制，下载后
+`ibx --version` 输出的就是这次发布的标签；对不上的话，冒烟测试会直接让发布
+失败。Cargo 只接受 `MAJOR.MINOR.PATCH`，因此位数不足的标签会补 `.0`
+（`v20261207.1` → `20261207.1.0`），完整的 semver 标签则原样使用；
+`Cargo.toml` 里的版本只是本地构建的占位值，不会随产物发布出去。
 
 同一个 workflow 也能手动执行 —— Actions → Release → Run workflow —— 用来预演：
 选好分支、填好版本号，**Publish** 不勾选时只构建并打包（产物汇总在

@@ -205,8 +205,15 @@ workflow (`.github/workflows/release.yml`), which builds the whole matrix and
 publishes only once every target is green:
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0   # build everything, then publish
+git tag v20261207.1 && git push origin v20261207.1   # build everything, then publish
 ```
+
+The tag is the version number. The workflow stamps it into every binary
+before compiling, so `ibx --version` on a downloaded artifact prints the tag it
+was released under, and a smoke step fails the release if it does not. Cargo
+only accepts `MAJOR.MINOR.PATCH`, so a short tag is padded
+(`v20261207.1` → `20261207.1.0`) and a full semver tag is used as written; the
+version in `Cargo.toml` is a placeholder for local builds and never ships.
 
 The same workflow can be run by hand — Actions → Release → Run workflow — to
 rehearse that: pick the branch, type a version, and leave **Publish** unticked to
