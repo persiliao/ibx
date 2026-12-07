@@ -10,6 +10,11 @@ name: Release
 # shipping anything. The version input names the release; publishing creates the
 # tag at the commit being built, so publish it from the branch you mean to ship.
 #
+# The tag *is* the version number: each matrix job stamps it into the crate
+# before compiling, so `ibx --version` on a downloaded artifact prints the tag it
+# was released under. The version checked into Cargo.toml is a placeholder for
+# local development only and never ships.
+#
 # Note: GitHub only offers the trigger once this file, workflow_dispatch
 # included, exists on the default branch.
 
@@ -20,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version, e.g. v0.1.0"
+        description: "Release version, e.g. v20261207.1"
         required: true
         type: string
       publish:
@@ -41,6 +46,7 @@ env:
   LINUX_GLIBC: "2.17"
   ZIG_VERSION: "0.17.0"
   # Version being released: the tag that triggered the run, or the manual input.
+  # Names the GitHub Release and is stamped into every binary.
   VERSION: ${{ github.event.inputs.version || github.ref_name }}
 
 jobs:
@@ -63,6 +69,24 @@ jobs:
           - { target: aarch64-pc-windows-msvc, os: windows-latest, name: ibx-windows-aarch64 }
     steps:
       - uses: actions/checkout@v4
+
+      # Cargo.toml holds a placeholder version, so the tag has to reach the
+      # binary here. Cargo only accepts MAJOR.MINOR.PATCH, which the date-style
+      # tag is not: it gets padded (v20261207.1 -> 20261207.1.0) and a full
+      # semver tag is taken as written. sed rewrites the one [package] line
+      # rather than installing cargo-set-version, and the edit lives only in
+      # this runner's checkout - nothing is committed back.
+      - name: Stamp the release version
+        shell: bash
+        run: |
+          version="${VERSION#v}"
+          while [ "$(printf %s "$version" | tr -cd . | wc -c)" -lt 2 ]; do
+            version="$version.0"
+          done
+          sed -E "s|^version = \"[^\"]*\"|version = \"$version\"|" Cargo.toml > Cargo.toml.tmp
+          mv Cargo.toml.tmp Cargo.toml
+          grep -m1 '^version = ' Cargo.toml
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -106,7 +130,14 @@ jobs:
           if [ "${{ runner.os }}" = "Windows" ]; then
             exe="$exe.exe"
           fi
-          "$exe" --version
+          # The version is the one thing a release must not get wrong, so the
+          # binary has to report the tag rather than the placeholder.
+          reported="$("$exe" --version)"
+          echo "$reported"
+          if [ "$reported" != "ibx ${RELEASE_VERSION}" ]; then
+            echo "::error::binary reports '$reported', expected 'ibx ${RELEASE_VERSION}'"
+            exit 1
+          fi
 
       - name: Package (tar.gz)
         if: runner.os != 'Windows'
